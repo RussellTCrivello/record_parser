@@ -71,6 +71,11 @@ pub struct ScanSummary {
     pub formats: HashMap<&'static str, usize>,
     pub warnings: HashMap<String, usize>,
     pub retries: usize,
+    /// True when the job was finalized as cancelled (state 5). Lets the CLI
+    /// distinguish "cancelled before any file was seen" (files_seen == 0,
+    /// exit 0 -- the user asked for cancellation) from a genuine zero-match
+    /// scan (exit 2).
+    pub cancelled: bool,
     pub elapsed_ms: u128,
 }
 
@@ -612,6 +617,7 @@ fn cancelled_before_processing(
         formats: Default::default(),
         warnings: Default::default(),
         retries: 0,
+        cancelled: true,
         elapsed_ms: started.elapsed().as_millis(),
     })
 }
@@ -880,6 +886,7 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
     let formats = aggregate.formats.clone();
     let warnings = aggregate.warnings.clone();
     drop(aggregate);
+    let mut cancelled = false;
     {
         let guard = lock(&shared);
         let final_state = if control.is_cancelled() {
@@ -889,6 +896,7 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
         } else {
             2
         };
+        cancelled = final_state == 5;
         guard.execute(
             "UPDATE processing_jobs SET state = ?2, finished_at = ?3, files_seen = ?4,
              files_done = ?5, records_done = ?6 WHERE id = ?1",
@@ -913,6 +921,7 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
         formats,
         warnings,
         retries,
+        cancelled,
         elapsed_ms: started.elapsed().as_millis(),
     })
 }

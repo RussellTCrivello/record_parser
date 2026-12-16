@@ -492,7 +492,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             }
             let cfg = build_scan_config(&a, mode, roots);
             let summary = ingest::run_scan(&vault, &cfg).map_err(|e| { eprintln!("error: scan failed: {}", e); 1 })?;
-            if summary.files_seen == 0 {
+            if summary.files_seen == 0 && !summary.cancelled {
                 eprintln!("error: no input files matched; check the path, extensions, and include/exclude filters");
                 return Err(2);
             }
@@ -533,7 +533,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             apply_path_policy(&mut cfg);
             cfg.walk.roots = roots;
             let summary = ingest::run_scan(&vault, &cfg).map_err(|e| { eprintln!("error: import failed: {}", e); 1 })?;
-            if summary.files_seen == 0 {
+            if summary.files_seen == 0 && !summary.cancelled {
                 eprintln!("error: no input files matched; check the supplied file paths");
                 return Err(2);
             }

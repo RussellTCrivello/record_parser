@@ -43,7 +43,7 @@ cargo build --release
 .\target\release\datavault.exe --help
 ```
 
-The supplied Windows logs confirm successful release compilation and CLI help. Full runtime smoke testing on Windows remains pending. Before production use there, replace the documented non-`/dev/urandom` random fallback with an OS CSPRNG.
+Supplied Windows logs (not retained in this repository) reported a successful release compilation and CLI help output; that result has not been re-validated here. An offline Windows build from vendored dependencies is currently unverified: the vendor set used for offline Linux builds contains resolution-only stubs for `windows-sys`, `windows-link`, and `hermit-abi`, which must be replaced with the real crates, together with a Windows std toolchain, before a genuine offline Windows build can be produced. Full runtime smoke testing on Windows remains pending. Before production use there, replace the documented non-`/dev/urandom` random fallback with an OS CSPRNG.
 
 ## PowerShell quick start
 
@@ -64,7 +64,7 @@ $SourceDir = Read-Host "Folder containing your .txt files"
 & $DV --vault $VAULT verify --integrity
 ```
 
-`--vault` is the destination repository, not the input folder. The database is `$VAULT\vault.db`. Missing paths and zero-file scans return exit code 2 rather than creating empty exports. To use `datavault` without a path in the current PowerShell session:
+`--vault` is the destination repository, not the input folder. The database is `$VAULT\vault.db`. Missing paths and zero-file scans return exit code 2 rather than creating empty exports. A scan cancelled by the user — even before any file is seen — is the exception: it exits 0 and records the job as cancelled. To use `datavault` without a path in the current PowerShell session:
 
 ```powershell
 $env:PATH = "$PWD\target\release;$env:PATH"
@@ -185,7 +185,7 @@ The supplied GitHub repository contains only a 15-byte README and `record_parser
 
 - SQLite is implemented; PostgreSQL is not.
 - Archive blocks use measured DEFLATE compression, not Zstandard.
-- Windows release compilation and CLI help are verified; full Windows runtime testing is pending.
+- Windows release compilation and CLI help were reported in supplied logs (not retained in this repository) and have not been re-validated; offline Windows builds from vendored sources are unverified (resolution-only dependency stubs). Full Windows runtime testing is pending.
 - This is not a claim of complete `rg.exe` compatibility.
 - Archive-only full-text search is not implemented; archive-backed record retrieval is implemented for reclassification and integrity verification.
 - The small-record benchmark remains net-negative; no universal compression ratio or production-readiness claim is made.

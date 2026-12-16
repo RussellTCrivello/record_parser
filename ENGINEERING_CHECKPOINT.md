@@ -398,9 +398,61 @@ schema convergence to the fresh v4 set from all of them.
   Windows vendor set must replace the 3 stubs with real windows-sys
   0.61.2 (+windows-link) and hermit-abi 0.1.19.
 
+### Stage 5 — source review + README vs implementation audit
+Read in full: export.rs, recognize.rs (both previously unread), README.
+Cross-checked claims with grep/static evidence. Fixes (all evidenced):
+- DEFECT (exit-code collision): a scan cancelled before any file was seen
+  finalized files_seen=0, and src/main.rs treated files_seen==0 as a
+  zero-match error -> exit 2 "no input files matched" for a user-requested
+  cancellation. Fix: ScanSummary.cancelled (set on the early-cancel
+  finalize and final_state==5 in run_scan); main scan+import zero-match
+  branches now require !cancelled. New e2e zero_match_scan_exits_2 pins
+  the genuine zero-match contract (exit 2, message, finalized job row
+  files_seen=0 state=1); existing cancel_during_early_phases pins exit 0
+  for cancelled scans.
+- DEFECT (recognizer JSON decoding): parse_json_string pushed raw bytes
+  as chars (`b[i] as char`), mangling every multi-byte UTF-8 sequence, and
+  mapped \uXXXX escapes to literal "uXXXX". Fix: decode full UTF-8 chars
+  (valid_up_to-guided, safe from_utf8 only -- no unsafe added) and decode
+  \uXXXX incl. surrogate pairs; malformed escapes -> U+FFFD without failing
+  the record. New unit test json_string_decoding_utf8_and_unicode_escapes.
+- README corrections: (1) Windows build status -- prior text claimed
+  release compilation "verified" from supplied logs; those logs are NOT
+  in the repo (only record_parser.exe is) and offline Windows build is
+  Blocked (Stage 4). Both statements now say so explicitly, including the
+  resolution-only stub caveat. (2) Zero-file exit code now documents the
+  cancelled exception (exit 0, job recorded cancelled).
+- VERIFIED accurate (no change): backup is checkpoint+file copy, README
+  already says "file-level snapshot, not the SQLite Online Backup API"
+  (db.rs:472-484 confirms fs::copy of db/key/archive). Rayon pool in
+  content search (search.rs ThreadPoolBuilder + par_iter). 64 KiB archive
+  blocks (archive.rs BLOCK_SIZE = 64*1024). Progress emits per insert
+  batch (9 emit sites in ingest.rs). --sink/--status-filter are real CLI
+  aliases (main.rs:136,166,170). RNG fallback documented insecure in
+  util.rs, matching README. Export semantics (export.rs): wide dynamic
+  columns by category occurrence (_2/_3 suffixes), sensitive categories
+  always [REDACTED], CSV UTF-8 BOM, hand-written XLSX (zip + inlineStr,
+  sheet splitting by rows), retention pruning only when days>0 -- all as
+  README describes. Reference-exe claims re-verified statically (not
+  executed): strings contain rusqlite-0.32.1, rayon-1.12, csv-1.4,
+  clap_builder-4, flate2-1.1, rust_xlsxwriter-0.79, parsed_records with
+  raw_line -- README version claims (0.32.1/1.12.0/1.4.0/0.79.4/4.6.7/
+  1.1.11) consistent with embedded crate-dir paths.
+- Noted, no change (heuristic by design, warnings/alternatives recorded):
+  contextual password inference (620 conf) in analyze(); recognizer is a
+  best-effort tokenizer for hostile text. Export materializes the full
+  result set in memory (rows Vec) -- known scalability trait, README does
+  not claim streaming export.
+- Unverified README claims carried to Stage 8: "compiled with Rust 1.63
+  during development" (only 1.100 available here; pinned deps are of
+  1.63-compatible vintage); historical measured-storage numbers (corpora
+  from earlier sessions; Stage 6 produces fresh numbers).
+- Suite: 19 unit + 2 migration + 6 regression e2e = 27 passed.
+  Cargo.lock churn hunks restored to committed form pre-commit.
+
 ### Next task
-Stage 5 — read export.rs + recognize.rs in full, README vs implementation
-audit (docs may overclaim: e.g. backup is file-copy not Online Backup
-API per db.rs comment; "resume" semantics; rayon mention in scan help);
-fix doc/code mismatches with evidence. Then Stage 6 benchmarks,
-Stage 7 clean extraction, Stage 8 acceptance report.
+Stage 6 — performance/reliability benchmarks: small/medium/large corpora
+across worker counts and queue capacities, repeated scans, resume after
+interruption; record wall time, throughput, DB size. Investigate writer
+coalescing ONLY where measurements prove benefit. Then Stage 7 clean
+extraction, Stage 8 acceptance report.

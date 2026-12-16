@@ -7,7 +7,10 @@
 //!     blocked in `send`; job stuck in `cancel_requested`);
 //!   * mid-file cancels were recorded as per-file processing errors;
 //!   * `files_seen` stayed 0 for the whole run (written only at finalize);
-//!   * reprocessing a known file failed with "no such table: record_fields".
+//!   * reprocessing a known file failed with "no such table: record_fields";
+//!   * a scan cancelled before any file was seen was misreported as a
+//!     zero-match scan (exit 2) instead of a user-requested cancellation
+//!     (exit 0) -- a genuine zero-match scan still exits 2.
 //!
 //! Every wait is bounded: a hang regression fails the test (child killed)
 //! instead of hanging the suite. Assertions are on database state, not on
@@ -492,5 +495,38 @@ fn sigkill_interruption_recovers_without_false_success() {
     assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM source_files WHERE status = 0"), files as i64);
     assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), (files * lines) as i64);
     assert_eq!(dup_groups(&conn), 0, "recovery must not duplicate partial work");
+    assert!(integrity_ok(&conn));
+}
+
+/// Exit-code contract for zero-match scans: a scan that genuinely matches no
+/// files exits 2 with a clear message (and a finalized zero-file job row),
+/// while a user-cancelled scan exits 0 (pinned by
+/// `cancel_during_early_phases`). Regression: the cancelled-before-discovery
+/// path initially shared the exit-2 branch because both had files_seen == 0.
+#[test]
+fn zero_match_scan_exits_2() {
+    let tmp = TempDir::new("zeromatch");
+    let corpus = tmp.sub("empty");
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+
+    let mut h = spawn_scan(&vault, &corpus, &logs, &[]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(60), "zero-match scan");
+    assert_eq!(status.code(), Some(2), "zero-match scan must exit 2, got {status}");
+
+    let err_text = fs::read_to_string(logs.join("scan.err")).unwrap_or_default();
+    assert!(
+        err_text.contains("no input files matched"),
+        "stderr must explain the zero-match exit: {err_text}"
+    );
+
+    let conn = db(&vault);
+    let job = latest_job(&conn);
+    assert!(job > 0, "zero-match scan still records its job row");
+    let row = job_row(&conn, job);
+    assert_eq!(row.files_seen, 0, "zero-match job files_seen: {row:?}");
+    assert_eq!(row.state, 1, "zero-match job finalizes done (not cancelled): {row:?}");
+    assert!(row.finished);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), 0);
     assert!(integrity_ok(&conn));
 }
