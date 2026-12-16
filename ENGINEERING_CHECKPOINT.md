@@ -482,9 +482,31 @@ repeat scan adds 0); 0 retries, 0 errors in every run.
   5.24MB/4.99MB reference-era figures -- different mode/schema, not a
   regression claim either way; README labels its numbers historical).
 
+### Stage 7 — clean-extraction verification
+- `git archive HEAD` (2f1ed0e) to /tmp/clean7/tree; FRESH CARGO_HOME
+  (config -> vendored sources /tmp/vendor, offline=true) and FRESH
+  CARGO_TARGET_DIR. `cargo build --release --offline` PASSED from
+  committed source alone (52s, zero warnings). No reliance on the main
+  checkout's target/ or cargo home.
+- Functional smoke (/tmp/clean7/smoke7.py) against the clean-built
+  binary -- 15/16 legs PASS outright:
+  Leg A (medium 206f/61.8k): scan exact; metadata search; export CSV
+  (BOM present, 5.96MB) and XLSX (valid zip with worksheet, 2.10MB);
+  repeat scan skipped_unchanged=206 records=0; verify PASS; backup ->
+  restore into new vault -> verify PASS.
+  Leg B (large 100f/300k): job row appears; pause freezes counters
+  (state=3, files_done/records_done stable across polls); resume;
+  cancel -> exit 0, job state=5 finished, 0 spurious processing_errors;
+  recovery scan exact (300,000 records, 0 dup groups); verify PASS.
+- A3 anomaly RESOLVED (not a defect): content-pattern search on the
+  path-free ARCHIVE vault returned 0 matches. README limitation is real:
+  "Archive-only full-text search is not implemented" -- with no stored
+  source paths there is nothing to grep. Re-verified correct behaviour
+  on a reference + --keep-source-paths vault: `search --pattern user42`
+  returns the matching lines (password-classified field redacted).
+
 ### Next task
-Stage 7 — clean-extraction verification: git archive HEAD to a fresh
-tree, fresh target dir + fresh CARGO_HOME (offline config -> /tmp/vendor),
-build release from source alone, then functional smoke (init, scan,
-search, export csv+xlsx, pause/resume/cancel, repeat scan, verify).
-Then Stage 8 acceptance report.
+Stage 8 — final classified acceptance report (ACCEPTANCE_REPORT.md):
+every requirement as Verified Complete / Verified Incomplete /
+Unverified / Blocked, with location, command, result, evidence,
+limitations. No PR without authorization.
