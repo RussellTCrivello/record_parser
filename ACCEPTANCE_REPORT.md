@@ -1,0 +1,152 @@
+# DataVault — Final Acceptance Report
+
+- **Branch / HEAD:** `arena/5e34b5b6-record-parser` @ `6baca40` (linear history:
+  `61e0bd3` → `5e9c86c` → `ea3b021` → `5668967` → `2f89306` → `e4a5887` →
+  `4f07630` → `2f1ed0e` → `6baca40`). Commit `5e9c86c` was never rewritten.
+- **Full detail source:** `ENGINEERING_CHECKPOINT.md` (per-stage evidence).
+- **How to read:** *Verified Complete* = exercised by a named test/run with
+  recorded output. *Verified Incomplete* = confirmed absent/limited by
+  evidence (documented where applicable). *Unverified* = no evidence either
+  way in this environment. *Blocked* = cannot be executed here; the precise
+  unblock condition is stated. Compilation alone is never counted as completion.
+
+## Test-suite summary (current)
+
+`cargo test --offline` → **27 passed** (19 unit + 2 migration e2e + 6 regression
+e2e), 0 failed, 0 warnings. Bounded waits throughout: a hang regression fails
+the test instead of hanging the suite.
+
+## Stage 1 — Preserve current state
+
+| Requirement | Class | Evidence |
+|---|---|---|
+| Inspect branch/commit/tree/remotes/checkpoint before changes; preserve all changes | **Verified Complete** | Initial state recorded in checkpoint (session 1–3); session-3 realignment to remote `5e9c86c` done by byte-identity verification + `git update-ref`/`read-tree` (no destructive ops) |
+| No reset/clean/force-checkout/test deletion; no rewrite of `5e9c86c` | **Verified Complete** | Linear history above; all work additive commits on the branch |
+
+## Stage 2 — Regression tests (pipeline correctness)
+
+Location: `src/pipeline.rs` (unit), `tests/regression_e2e.rs` (binary-level,
+cross-process, DB-state assertions).
+
+| Requirement | Class | Verification | Actual result | Limitations |
+|---|---|---|---|---|
+| Exact accounting: submitted/received/completed/aborted/queued/never-submitted | Verified Complete | `cargo test --offline pipeline::` (8 tests) | Identities exact in all scenarios incl. buffered cancel (handed∈[2,4] under the documented 400 ms control-refresh throttle) | Throttle window is contractual, documented in test comments |
+| Pause during discovery/hashing/processing; resume without loss | Verified Complete | `pause_then_resume_no_loss`, e2e `pause_at_start_then_resume_completes`, `pause_resume_cancel_then_recovery_scan` | Counters freeze while paused; resume completes exactly once (DB counts) | Discovery-vs-hashing pause not externally distinguishable (both precede processing); proven jointly, not separately |
+| Cancellation: empty/full queue, during hashing, DB ops, file processing; cancel-then-reprocess | Verified Complete | `cancel_with_full_queue_unblocks_producer` (the original hang), `cancelled_before_processing...`, e2e `cancel_during_early_phases` | Prompt clean exit, job state 5, **0 spurious per-file errors**, truthful `files_seen`; recovery scan completes exact counts | — |
+| Shutdown: no blocked producer/workers, orphaned threads, deadlocks, wrong status | Verified Complete | Unit cancel tests + e2e bounded `wait_exit` (kills+ fails on timeout) | No hangs across suite runs; job states correct (1 done / 2 interrupted / 3 paused / 5 cancelled) | SIGKILL case covered separately below |
+| Recovery: interrupted jobs, partial files, repeated scans, duplicates, DB integrity | Verified Complete | e2e `sigkill_interruption_recovers_without_false_success`, `repeated_scans_and_reprocess_after_change` | Killed job not finalized, not state 1; rescan reprocesses partials exactly; unchanged skipped=files; dup groups 0; `integrity_check=ok` | — |
+| Tests reproduce prior defects; fail if defects return; assertions not weakened | Verified Complete | Defect history in checkpoint; tests written against reproduced failures (cancel hang, `record_fields`, exit-code collision) | Each pinned defect has ≥1 test asserting exact DB state/exit code | Original 206-file incident: see *Unverified* below |
+
+Proven defects fixed along the way (commits `5e9c86c`, `ea3b021`, `e4a5887`):
+producer Receiver clone kept the bounded channel connected under cancel
+(forever-hang); control/progress/error lock-order inversions; mid-file cancel
+recorded as per-file errors; `files_seen` written only at finalize (and job row
+created after discovery); stale `DELETE FROM record_fields` after schema v3
+dropped the table; cancelled-before-discovery misreported as zero-match exit 2.
+
+## Stage 3 — Migration audit
+
+Location: `migrations/001–004_*.sql`, `src/db.rs` (`init_schema`, `migrate_v3`,
+`migrate_v4`, `ensure_indexes`), permanent tests `tests/migration_e2e.rs`.
+
+| Requirement | Class | Verification | Actual result |
+|---|---|---|---|
+| Fresh initialization | Verified Complete | Binary-created fresh reference vault; opened by current code | Schema v4, 10 tables, 9 indexes |
+| Upgrade from every supported prior schema | Verified Complete* | Fixture matrix (v1-shaped, v2-shaped, v3-shaped, v4-without-version-row, meta-only, empty-file) + 2 permanent migration e2e tests | All fixtures: open ok, version→4, `stats --persist` ok, scan ok, FK violations 0, **schema diff vs fresh = 0**, idempotent second open |
+| Repeated execution safety | Verified Complete | Harness second-open check on every fixture | Idempotent on all shapes |
+| Indexes/constraints/FK/transactions | Verified Complete | `PRAGMA foreign_key_check`, schema diffs, index presence | 0 FK violations post-fix; indexes converge via 004 + `ensure_indexes()` on every open |
+| Protection of existing databases | Verified Complete | v1 fixture data preserved (records packed, custom meta kept); v2 valid `class_id=1` preserved | Legacy columns/tables dropped only per migration design; no source files deleted |
+
+\* **Documented uncertainty:** the original v1/v2 schemas did not survive, so the
+v1/v2 fixture shapes were reconstructed from migration-code guards in `db.rs`;
+names of indexes dropped by 002 remain guesses (harmless under `IF EXISTS`).
+What is verified is convergence behavior from every shape the code anticipates.
+
+Defects proven by fixtures and fixed (`2f89306`): (A) upgrade path never created
+`archive_blocks`/`processing_errors`/`storage_statistics` — v1-shaped DB failed
+to *open* (`no such table: main.archive_blocks`), DB without
+`storage_statistics` failed on `stats --persist`; fixed by 004 creating the full
+v4 table set `IF NOT EXISTS`. (B) `class_id=0` ADD COLUMN defaults survived as FK
+orphans (exactly 2 violations in fixture); fixed by conditional `('unknown','')`
+sentinel backfill in `migrate_v4` (inserted only when orphans exist).
+
+## Stage 4 — Dependency vendoring / offline reproducibility
+
+Location: `/tmp/vendor` (71 crates), `/tmp/cargohome/config.toml`, `Cargo.lock`.
+
+| Requirement | Class | Verification | Actual result |
+|---|---|---|---|
+| Vendored crates match exact `Cargo.lock` versions | Verified Complete | Scripted audit vs lock (name/version/checksum per crate) | **71/71 match; 0 problems**; no `workspace=true` leftovers; 0 symlinks |
+| Linux offline build | Verified Complete | Clean-target `cargo check --offline`; Stage 7 clean-tree release build | Passes from vendor sources alone |
+| Genuine Windows offline build | **Blocked** | `cargo check --offline --target x86_64-pc-windows-msvc` | `E0463: can't find crate for core` — no Windows std in sandbox; `static.rust-lang.org` unreachable. Vendor set holds **resolution-only stubs** for `windows-sys` 0.61.2, `windows-link` 0.2.1, `hermit-abi` 0.1.19 (Linux graph only). Unblock: Windows host with MSVC std + real crates replacing the 3 stubs |
+
+Provenance exceptions (recorded, not silent substitutions): regex 1.7.3 /
+regex-syntax 0.6.29 from AOSP mirrors (upstream tags removed; pinned commits
+`13807824…`/`713de16f…`); untagged releases at pinned commits (heck 0.4.1,
+allocator-api2 0.2.22, lazy_static 1.5.1, zip 0.6.6, winapi-*gnu 0.4.0); several
+2026 repo renames resolved. Real winapi crates are vendored.
+
+## Stage 5 — Source review + documentation audit
+
+Read in full: `export.rs`, `recognize.rs`, `README.md`, checkpoint; pipeline/db
+previously read in full. Findings (`e4a5887`):
+
+| Requirement | Class | Result |
+|---|---|---|
+| Review export.rs | Verified Complete | Semantics match README (wide dynamic columns, `[REDACTED]` sensitive, CSV BOM, hand-written XLSX sheet splitting, prune only when days>0). Known trait: export materializes the full result set in memory — not claimed otherwise |
+| Review recognize.rs | Verified Complete | **Defect fixed:** JSON string decoding mangled multi-byte UTF-8 (byte-wise `as char`) and ignored `\uXXXX` escapes. Now decodes UTF-8 chars + `\uXXXX` incl. surrogate pairs; malformed escapes → U+FFFD. New unit test. Heuristic classification (incl. contextual password inference) is by design with alternatives/ambiguity recorded |
+| Review pipeline/database code | Verified Complete | Stages 2–3 defects above; `db.rs` backup = checkpoint + file copy of db/key/archive (README already honest: "not the SQLite Online Backup API") |
+| README/install instructions vs implementation | Verified Complete | Verified accurate: 64 KiB blocks (`archive.rs`), Rayon pool in content search (`search.rs`), per-batch progress emits, `--sink`/`--status-filter` aliases exist, insecure `/dev/urandom` fallback documented in code. **Corrections made:** Windows "verified" claims (logs not retained in repo; offline Windows build Blocked per Stage 4) and zero-file exit code (cancelled scans now exit 0, documented) |
+| Reference-binary claims | Verified Complete (static) | Strings in `record_parser.exe` (inspected, never executed) confirm rusqlite-0.32.1, rayon-1.12, csv-1.4, clap_builder-4, flate2-1.1, rust_xlsxwriter-0.79, `parsed_records`/`raw_line` — consistent with README |
+
+## Stage 6 — Performance and reliability
+
+Location: harness `/tmp/bench6/bench6.py` (ephemeral; numbers in checkpoint);
+release binary.
+
+| Requirement | Class | Actual results |
+|---|---|---|
+| Small/medium/large benchmarks | Verified Complete | Small 64f/35.2k rec: 1.58–2.02 s. Medium 206f/61.8k: 3.12–3.94 s. Large 100f/300k: ~16.0 s (≈18.8k rec/s), DB 70.5 MB, peak RSS 72.1 MiB. Every run exit 0, summary counts == DB counts, 0 retries/errors |
+| Worker counts / queue capacities | Verified Complete | Medium: -j1 3,938 ms → -j2/q4 3,294 ms → -j4/q128 3,116 ms → defaults 3,183 ms. Sublinear past 2 workers; queue 4 vs 128 immaterial at these sizes |
+| Repeated scans | Verified Complete | Unchanged medium rescan: **75 ms**, skipped=206/206, +0 records |
+| DB write throughput / memory budget | Verified Complete | `--max-memory-mb 64` run exact (3,249 ms, exit 0); peak RSS measured 72.1 MiB (300k rec, -j4) |
+| Reliability under load | Verified Complete | `verify --integrity` PASS on 300k vault (FK 0, 300,000 field refs checked/0 failed) |
+| Writer coalescing investigation | Verified Complete (investigation); **not adopted** | Scaling curve shows ≤5% headroom j2→j4 — does not prove benefit justifying a durability/cancellation-sensitive commit-path redesign. No code change (evidence-based decision, checkpointed) |
+
+## Stage 7 — Clean-extraction verification
+
+| Requirement | Class | Verification | Actual result |
+|---|---|---|---|
+| Build from fresh committed source, no prior artifacts/global deps | Verified Complete | `git archive HEAD` → fresh tree + fresh `CARGO_HOME` (offline→vendor) + fresh target; `cargo build --release --offline` | **Pass** (52 s, 0 warnings) from source alone |
+| DB init, scan/index, search, export | Verified Complete | Smoke `/tmp/clean7/smoke7.py` Leg A | Scan exact (206/61,800); metadata search ok; CSV export (BOM) ok; XLSX export (valid zip/sheet) ok; repeat scan skip ok; verify PASS; backup→restore→verify PASS |
+| Pause/resume/cancel, recovery, repeat scans | Verified Complete | Smoke Leg B (large corpus) | Pause froze counters (state 3); resume; cancel → exit 0, state 5, 0 spurious errors; recovery scan exact (300,000 rec, 0 dups); verify PASS |
+| Content search | Verified Complete* | Leg A3 anomaly investigated | 0 matches in path-free archive vault = **documented limitation** (below); correct matches (redacted) on reference+`--keep-source-paths` vault |
+
+## Stage 8 — This report
+
+| Requirement | Class | Result |
+|---|---|---|
+| Classified acceptance report with location/command/result/evidence/limitations | Verified Complete | This file; committed on the branch |
+
+## Cross-cutting unresolved items (explicit)
+
+| Item | Class | Detail |
+|---|---|---|
+| **Original incident root cause** ("206 discovered, 0 indexed/extracted on first scan") | **Unverified** | Never reproduced: plain 20/206-file scans and the full 206×3000 completion were exact before and after fixes. Five proven defects in the same pipeline (cancel hang, lock-order, mid-file cancel misclassification, `files_seen` finalization, stale `record_fields` delete) were fixed and pinned by tests, but **none is claimed as the proven original cause**. `DATAVAULT_TRACE=1` stage tracing is retained for recurrence. A `processing_jobs` state 4 after a manual cancel is expected cancel-requested state, not evidence of original cause |
+| Rust 1.63 toolchain compatibility | **Unverified** | Only Rust 1.100.1 available here. Pinned deps are of 1.63-compatible vintage (README historical claim), but no 1.63 compilation was performed in this engagement |
+| Windows runtime behavior | **Unverified** | Compilation/help reported in supplied logs (not retained in repo); runtime smoke pending. Offline Windows build additionally **Blocked** (Stage 4) |
+| Archive-only full-text (content) search | **Verified Incomplete** | Documented README limitation. In path-free vaults `search --pattern` returns 0 matches with exit 0 (silent). Metadata/archive retrieval works; original-content search requires retained source paths |
+| PostgreSQL backend | **Verified Incomplete** | Documented non-feature ("SQLite is implemented; PostgreSQL is not") |
+| Complete `rg.exe` compatibility | **Verified Incomplete** | Documented non-claim in README |
+| Small-record storage savings | **Verified Incomplete (negative)** | README's own measured small corpus is net-negative (metadata overhead > input); fresh Stage 6 numbers consistent. Corpus-dependent, honestly reported by `stats --storage-breakdown` |
+
+## PR readiness
+
+All code-side stages (2–7) are complete with permanent tests. Remaining open
+items are environmental (*Blocked* Windows offline build; *Unverified* Rust 1.63
+and Windows runtime — both need hosts/toolchains unavailable in this sandbox) or
+historical (*Unverified* original-incident cause, with tracing retained). No
+defect found in this engagement remains unfixed. **Recommendation:** the branch
+is ready to be proposed as a pull request when you authorize it; the precise
+blockers to *full* verification are listed above and none is a code defect in
+this branch. No PR has been opened (awaiting your authorization).

@@ -505,8 +505,32 @@ repeat scan adds 0); 0 retries, 0 errors in every run.
   on a reference + --keep-source-paths vault: `search --pattern user42`
   returns the matching lines (password-classified field redacted).
 
+### Stage 8 — acceptance report COMPLETE (all stages done)
+ACCEPTANCE_REPORT.md committed: every requirement classified
+(Verified Complete / Verified Incomplete / Unverified / Blocked) with
+location, command, result, evidence, limitations.
+- Verified Complete: state preservation; regression suite (27 tests:
+  19 unit + 2 migration + 6 e2e, 0 warnings); migration audit (2 proven
+  defects fixed, fixtures converge to fresh v4); Linux vendoring 71/71 +
+  offline build; source/README audit (2 defects fixed, claims verified);
+  benchmarks performed (coalescing investigated, not adopted on evidence);
+  clean extraction (offline build + full functional smoke).
+- Verified Incomplete (documented): archive-only content search,
+  PostgreSQL, full rg.exe compatibility, negative small-corpus savings.
+- Unverified: original 206-file incident root cause (never reproduced;
+  tracing retained -- NOT claimed solved); Rust 1.63 compilation;
+  Windows runtime.
+- Blocked: genuine Windows offline build (no Windows std in sandbox;
+  3 resolution-only vendor stubs) -- unblock needs a Windows host with
+  MSVC std + real windows-sys/windows-link/hermit-abi crates.
+- Final suite state: cargo test --offline = 27 passed. HEAD history
+  linear from 61e0bd3; 5e9c86c intact. No PR opened (awaiting user
+  authorization); report recommends the branch is PR-ready from the
+  code side, with the environmental blockers above stated precisely.
+
 ### Next task
-Stage 8 — final classified acceptance report (ACCEPTANCE_REPORT.md):
-every requirement as Verified Complete / Verified Incomplete /
-Unverified / Blocked, with location, command, result, evidence,
-limitations. No PR without authorization.
+None outstanding in the 8-stage plan. Awaiting user decision:
+authorize PR, or direct follow-up on any Unverified/Blocked item
+(requires: Windows host for offline build/runtime; Rust 1.63 toolchain
+for MSRV check; original-incident reproduction requires the original
+environment -- Datavault trace remains in code for that).
