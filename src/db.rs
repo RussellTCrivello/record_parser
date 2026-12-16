@@ -307,6 +307,36 @@ fn migrate_v4(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    // Backfill dangling class_id references (Stage 3 candidate B, proven
+    // by fixture: PRAGMA foreign_key_check reported the class_id=0 rows).
+    // Rows migrated from shapes without text classifications kept the
+    // ADD COLUMN default class_id = 0, which references no dictionary
+    // row. Point every orphan at an explicit ('unknown', '') sentinel so
+    // the upgraded database satisfies its own foreign keys. This runs
+    // for every <4 upgrade (v1/v2 reach it after migrate_v3; v3 reaches
+    // it directly), inside the same transaction as the rebuilds.
+    if column_exists(&tx, "record_index", "class_id")?
+        && table_exists(&tx, "classification_dictionary")?
+    {
+        // Insert the sentinel only when an orphan actually exists, so
+        // clean upgrades do not gain an unused dictionary row.
+        tx.execute(
+            "INSERT OR IGNORE INTO classification_dictionary(classification, tags)
+             SELECT 'unknown', ''
+             WHERE EXISTS (
+                 SELECT 1 FROM record_index
+                 WHERE class_id NOT IN (SELECT id FROM classification_dictionary))",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE record_index
+             SET class_id = (SELECT id FROM classification_dictionary
+                             WHERE classification = 'unknown' AND tags = '')
+             WHERE class_id NOT IN (SELECT id FROM classification_dictionary)",
+            [],
+        )?;
+    }
+
     tx.commit()?;
     conn.execute_batch("PRAGMA foreign_keys=ON; VACUUM;")?;
     Ok(())

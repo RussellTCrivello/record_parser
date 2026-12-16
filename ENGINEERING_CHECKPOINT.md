@@ -324,3 +324,83 @@ Stage 3 fixture execution + any proven migration fixes, then Stage 4
 dependency audit (incl. regex/regex-syntax AOSP provenance + stub
 policy), Stage 5 source review (export.rs/recognize.rs/README -- still
 unread), Stage 6 benchmarks, Stage 7 clean extraction, Stage 8 report.
+
+## Update 2026-12-16 (session 4): Stage 3 complete; Stage 4 audit done
+
+### Stage 3 — migration verification (fixtures in /tmp/stage3.py)
+Fixtures: fresh(binary-created ref), v1-shaped (text classifications,
+record_fields, legacy cols; archive_blocks/processing_errors/
+storage_statistics/classification_dictionary absent), v2-shaped (packed,
+class_id=0 rows, no storage_statistics), v3-shaped, v4-without-version-row,
+meta-only, empty-file. Each: binary open (migrate) -> schema_version,
+counts, integrity_check, foreign_key_check, schema-vs-fresh diff,
+`stats --persist`, archive-mode scan, `verify`, second-open idempotency.
+
+BOTH candidates PROVEN (pre-fix):
+- A (worse than suspected): v1 fixture failed to OPEN ("no such table:
+  main.archive_blocks" from 004's index creation -- the upgrade path
+  never created archive_blocks/processing_errors/storage_statistics).
+  v2 fixture opened but `stats --persist` failed ("no such table:
+  storage_statistics").
+- B: v2 fixture foreign_key_check = exactly the 2 class_id=0 rows.
+Fixes (only where proven):
+- migrations/004: CREATE TABLE IF NOT EXISTS for the full v4 table set
+  before index creation (no-op on complete DBs; makes any subset-shaped
+  historical DB upgrade-safe).
+- db::migrate_v4: backfill dangling class_id to ('unknown','') sentinel,
+  inserted only when an orphan exists (single conditional INSERT +
+  UPDATE inside the rebuild transaction; covers v1/v2 via v3 chain and
+  v3 directly).
+Post-fix: ALL fixtures open=0 version=4 persist=0 scan=0 idempotent,
+fk=0, schema-vs-fresh diffs=0 (tables+columns+FKs+indexes+uniques).
+verify_rc=3 on data fixtures is EXPECTED (fixture rows reference
+nonexistent on-disk files; verify reports them; integrity ok).
+Spot-checks: v1 records packed (field_data len>0, masks set), class_ids
+correct, custom meta preserved, record_fields/duplicate_groups dropped,
+legacy columns gone; v2 orphans -> sentinel id. Clean-path upgrades gain
+no sentinel row.
+Permanent tests: tests/migration_e2e.rs (2 tests: v1 upgrade+preserve+
+persist+scan+idempotent+schema==fresh; v2 orphan backfill + persist).
+Full suite: 18 unit + 5 e2e + 2 migration = 25 pass.
+Uncertainty (unchanged): v1/v2 shapes are reconstructions from the
+migration code's guards -- there are no surviving originals. 002's
+dropped-index names remain guesses (IF EXISTS; harmless). What is
+VERIFIED is behaviour against every shape the code anticipates, plus
+schema convergence to the fresh v4 set from all of them.
+
+### Stage 4 — dependency provenance / offline reproducibility
+- Vendor audit (scripted vs Cargo.lock): 71/71 dirs; every manifest
+  name+version matches lock; every .cargo-checksum.json package field
+  matches lock checksum; 0 problems. No `workspace = true` leftovers in
+  any vendored manifest (crossbeam inlining verified); 0 symlinks remain
+  in /tmp/vendor (materialization verified).
+- Clean-target offline check PASSES (CARGO_TARGET_DIR fresh: deps compile
+  from vendor sources alone) -- no reliance on prior build artifacts.
+- Provenance exceptions (must not silently substitute): regex 1.7.3 +
+  regex-syntax 0.6.29 from msft-mirror-aosp commits 13807824../713de16f..
+  (upstream tags removed in 2026 restructure; AOSP-imported pristine
+  crate trees, AOSP-only files stripped, as-published normalized
+  Cargo.toml kept). Untagged releases at exact commits: heck 0.4.1,
+  allocator-api2 0.2.22, lazy_static 1.5.1, zip 0.6.6, winapi-*gnu 0.4.0
+  (winapi-rs fa4e2c5 subdirs). Renamed repos resolved (rusqlite org,
+  clap monorepo subdirs, sfackler/fallible-streaming-iterator,
+  BurntSushi/same-file, SergioBenitez/version_check, rayon-core-v* tag,
+  vcpkg-rs-* tag).
+- STUBS (resolution-only, Linux graph): windows-sys 0.61.2,
+  windows-link 0.2.1, hermit-abi 0.1.19 -- empty libs with the features/
+  deps dependents request. NEVER valid for a Windows build.
+- Windows offline build: BLOCKED in this sandbox. Probe:
+  `cargo check --offline --target x86_64-pc-windows-msvc` ->
+  E0463 "can't find crate for core ... target may not be installed";
+  only x86_64-unknown-linux-gnu std is present and the windows std
+  component cannot be fetched (static.rust-lang.org unreachable).
+  Real winapi/winapi-util/winapi-*-gnu crates ARE vendored; a genuine
+  Windows vendor set must replace the 3 stubs with real windows-sys
+  0.61.2 (+windows-link) and hermit-abi 0.1.19.
+
+### Next task
+Stage 5 — read export.rs + recognize.rs in full, README vs implementation
+audit (docs may overclaim: e.g. backup is file-copy not Online Backup
+API per db.rs comment; "resume" semantics; rayon mention in scan help);
+fix doc/code mismatches with evidence. Then Stage 6 benchmarks,
+Stage 7 clean extraction, Stage 8 acceptance report.
