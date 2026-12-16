@@ -577,15 +577,47 @@ pub fn trace_stage(msg: &str) {
     }
 }
 
+/// Finalize a scan cancelled before the processing pipeline started
+/// (before/during discovery, or during change-detection hashing): mark the
+/// job cancelled (state 5), checkpoint the truthful `files_seen`
+/// denominator (files discovered/considered so far -- never inflated to a
+/// total that was never established), and return an empty summary.
+/// Cancellation is not recorded as a per-file processing error.
+fn cancelled_before_processing(
+    shared: &Arc<Mutex<Connection>>,
+    job_id: i64,
+    files_seen: usize,
+    skipped: usize,
+    started: std::time::Instant,
+) -> Result<ScanSummary> {
+    {
+        let guard = lock(shared);
+        guard.execute(
+            "UPDATE processing_jobs SET state = 5, finished_at = ?2, files_seen = ?3,
+             files_done = 0, records_done = 0 WHERE id = ?1",
+            params![job_id, now(), files_seen as i64],
+        )?;
+    }
+    trace_stage(&format!(
+        "finalize_cancelled_early job_id={} files_seen={} skipped_unchanged={}",
+        job_id, files_seen, skipped
+    ));
+    Ok(ScanSummary {
+        files_seen,
+        files_done: 0,
+        files_skipped: skipped,
+        records: 0,
+        errors: Vec::new(),
+        new_content_objects: 0,
+        formats: Default::default(),
+        warnings: Default::default(),
+        retries: 0,
+        elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
 pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummary> {
     let started = std::time::Instant::now();
-    let (files, walk_errors) = walk::discover(&cfg.walk)?;
-    trace_stage(&format!(
-        "discover roots={:?} files={} walk_errors={}",
-        cfg.walk.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-        files.len(),
-        walk_errors.len()
-    ));
 
     let scan_conn = Connection::open(vault.db_path())?;
     db::pragmas(&scan_conn)?;
@@ -611,9 +643,35 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
         guard.last_insert_rowid()
     };
 
-    // Control plane exists before change detection so pause/cancel are
-    // honoured during the (potentially long) hashing pass as well.
+    // Control plane first: the job row (and therefore a target for
+    // `control --pause/--resume/--cancel` from another process) exists
+    // before discovery, and every stage below polls it. Previously the row
+    // was created after discovery, so early-stage control was impossible
+    // and a cancel issued then had no job to attach to.
     let control = crate::pipeline::ControlState::new(Some(shared.clone()), job_id);
+
+    if control.wait_if_paused().is_err() {
+        trace_stage(&format!("cancelled_before_discovery job_id={}", job_id));
+        return cancelled_before_processing(&shared, job_id, 0, 0, started);
+    }
+
+    let (files, walk_errors) = walk::discover(&cfg.walk, Some(&control))?;
+    trace_stage(&format!(
+        "discover roots={:?} files={} walk_errors={}",
+        cfg.walk.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        files.len(),
+        walk_errors.len()
+    ));
+    if control.is_cancelled() {
+        // Discovery stopped early: files_seen is the partial count found
+        // so far, which is the truthful denominator for this aborted scan.
+        trace_stage(&format!(
+            "cancelled_during_discovery job_id={} partial_files={}",
+            job_id,
+            files.len()
+        ));
+        return cancelled_before_processing(&shared, job_id, files.len(), 0, started);
+    }
 
     // Incremental: skip files whose content fingerprint is unchanged.
     // The database lock is taken only briefly per file: holding it across
@@ -679,27 +737,10 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
     }
 
     if cancelled_early {
-        // Cancel requested before/during hashing: process nothing, finalize
-        // as cancelled with exact accounting (files_seen still checkpointed
-        // below via the finalize UPDATE).
-        let guard = lock(&shared);
-        guard.execute(
-            "UPDATE processing_jobs SET state = 5, finished_at = ?2, files_seen = ?3,
-             files_done = 0, records_done = 0 WHERE id = ?1",
-            params![job_id, now(), files.len() as i64],
-        )?;
-        return Ok(ScanSummary {
-            files_seen: files.len(),
-            files_done: 0,
-            files_skipped: skipped,
-            records: 0,
-            errors: Vec::new(),
-            new_content_objects: 0,
-            formats: Default::default(),
-            warnings: Default::default(),
-            retries: 0,
-            elapsed_ms: started.elapsed().as_millis(),
-        });
+        // Cancel requested during hashing: process nothing, finalize as
+        // cancelled with exact accounting (the files_seen checkpoint above
+        // is rewritten with the same truthful value by the helper).
+        return cancelled_before_processing(&shared, job_id, files.len(), skipped, started);
     }
 
     let total_bytes = changed.iter().map(|(path, _)| file_size(path)).sum();
@@ -799,7 +840,18 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
             "pipeline_start attempt={} pending={} workers={} queue_capacity={}",
             retries, pending.len(), pipe_cfg.workers, pipe_cfg.queue_capacity
         ));
-        crate::pipeline::run(pending.clone(), pipe_cfg.clone(), control.clone(), process)?;
+        let stats = crate::pipeline::run(pending.clone(), pipe_cfg.clone(), control.clone(), process)?;
+        trace_stage(&format!(
+            "pipeline_stats attempt={} submitted_total={} submitted={} received={} discarded={} handed_to_worker={} left_in_queue={} never_submitted={}",
+            retries,
+            stats.submitted_total,
+            stats.submitted,
+            stats.received,
+            stats.discarded,
+            stats.handed_to_worker(),
+            stats.left_in_queue(),
+            stats.never_submitted()
+        ));
         let remaining = failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
         trace_stage(&format!(
             "pipeline_end attempt={} failed={} cancelled={}",

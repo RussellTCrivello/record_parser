@@ -163,3 +163,99 @@ Remaining work (from Next actions): regression tests for pipeline
 accounting/pause-cancel (5), performance pass (6), docs/final report/
 clean-extraction check (7). Also still unread: `export.rs`, `recognize.rs`
 (grep: no SQL in them).
+
+## Update 2026-12-16 (session 3): post-commit verification begins
+
+### Stage 1 — initial state (recorded before any changes)
+- Repo: branch `arena/5e34b5b6-record-parser`, remote
+  `https://github.com/RussellTCrivello/record_parser.git`.
+- Snapshot quirk found: session restart left local HEAD at `61e0bd3` with
+  session-2 work as uncommitted/untracked files. Remote branch ref is
+  `5e9c86c4c7207ed150a8cee875e56df3bae24b34` (session-2 commit, pushed).
+- Verified byte-identity: `git diff 5e9c86c -- src Cargo.toml Cargo.lock
+  README.md` empty; hash-object of all 5 formerly-untracked files
+  (checkpoint + migrations 001-004) matches their blobs in `5e9c86c`.
+- Aligned local ref WITHOUT touching working files:
+  `git update-ref refs/heads/arena/5e34b5b6-record-parser 5e9c86c...` +
+  `git read-tree HEAD`. Result: HEAD=5e9c86c, `git status` clean.
+  No reset/clean/force-checkout used; `5e9c86c` not amended.
+- No PR to be opened this session until evidence supports readiness.
+- Next task: Stage 2 — permanent regression tests (pipeline accounting,
+  pause/resume, cancellation, shutdown, recovery).
+
+## Update 2026-12-16 (session 3): Stage 2 regression suite complete
+
+### Environment rebuild (/tmp wiped between sessions)
+Toolchain + vendor + test corpora lived in /tmp and were lost. Rebuilt:
+- Rust 1.100.1 via PyPI `rustc-bin==1.100.1` -> /tmp/rustenv (same route).
+- All 71 locked crates re-vendored from GitHub codeload -> /tmp/vendor
+  (script /tmp/vendor.py, cache /tmp/tarballs). Provenance changes vs
+  session 2 (upstream restructures since): rusqlite now at
+  rusqlite/rusqlite (tags v0.28.0, sys0.25.2); clap_lex from clap monorepo
+  subdir @v3.2.25; fallible-streaming-iterator at
+  sfackler/fallible-streaming-iterator; same-file at BurntSushi/same-file;
+  version_check at SergioBenitez/version_check; rayon-core tag
+  rayon-core-v1.12.1; vcpkg tag vcpkg-rs-0.2.15; serde extracted from
+  subdir (repo root is a virtual workspace manifest).
+- regex 1.7.3 + regex-syntax 0.6.29: BurntSushi/regex has NO tags and its
+  master was reset to a 2017 commit (2026 restructure), so 2022 sources
+  are unavailable upstream. Vendored instead from msft-mirror-aosp
+  (AOSP) exact "Upgrade to X" commits: regex@13807824140b (1.7.3),
+  regex-syntax@713de16f11e3 (0.6.29), minus AOSP-only files, keeping the
+  cargo-normalized (as-published) Cargo.toml. Flagged for Stage 4 audit.
+- Windows stubs unchanged (windows-sys 0.61.2, windows-link 0.2.1,
+  hermit-abi 0.1.19); real winapi* crates vendored.
+- Offline `cargo check` passes again. Committed Cargo.lock kept at v3
+  with hermit-abi->libc edge (cargo 1.100 rewrites it locally to v4 +
+  stub graph; restore hunks before committing, never cargo after).
+
+### Code changes for testability/control coverage
+- `pipeline::run` now returns `PipelineStats {submitted_total, submitted,
+  received, discarded}` (+ handed_to_worker/left_in_queue/never_submitted).
+  Accounting identities are asserted exactly by tests.
+- `walk::discover` takes `Option<&ControlState>` and polls it between
+  roots and every 256 entries; cancel returns the partial file list.
+- `run_scan` reordered: DB/job-row/ControlState are created BEFORE
+  discovery (previously after), with a pre-discovery gate and a
+  discovery-cancel finalize via new `cancelled_before_processing` helper
+  (state=5, truthful partial files_seen). Hashing-cancel path reuses it.
+
+### Tests added (all passing; 23 total with pre-existing 10)
+Unit (`src/pipeline.rs`, 8): full-completion exact accounting; empty job
+list; zero-workers default; cancel-before-start (empty queue); cancel with
+FULL queue unblocks producer (the original hang regression -- bounded
+15-20s waits turn any future hang into a failure); cancel with buffered
+queue; pause-then-resume no loss (frozen counter sampled twice); cancel
+while paused. All pipeline collects use recv_timeout so hangs fail fast.
+E2E (`tests/regression_e2e.rs`, 5; dev-dep rusqlite, same locked version):
+pause->resume->cancel->recovery full cycle with exact DB assertions
+(state 5, files_seen, 0 errors, status0==files_done, recovery to
+24 files/72000 records/0 dups/integrity ok); cancel at earliest moment
+(job row just created; state 5, partial denominator, then full scan);
+pause at earliest moment then resume to exact completion; repeated scans
+(unchanged skip; changed-file reprocess replaces records -- permanent
+record_fields regression); SIGKILL mid-scan (no false success:
+finished_at NULL, state != done; rescan recovers exactly).
+`cargo test --offline`: 18 unit + 5 e2e pass (~36s wall).
+
+### Honest limitations of Stage 2 coverage
+- Pause during discovery vs during hashing are not externally
+  distinguishable (both precede processing; no per-stage counter in DB).
+  Covered at the seam: control is now polled inside the walk (code) and
+  e2e pauses/cancels at the earliest observable moment. A dedicated
+  walk-level unit test with a fake control was not added (ControlState
+  needs a DB; polling logic is 6 lines and exercised e2e).
+- "Cancellation during database operations" is covered indirectly:
+  mid-file cancel in e2e lands during processing, which includes DB
+  batch transactions; there is no hook to cancel at a precise SQL
+  statement boundary, and none was invented.
+- Shared 400ms control-refresh throttle contract (documented in test):
+  after cancel lands, at most one extra job per worker may start before
+  the flag is observed; accounting identities always hold exactly.
+- E2E timing uses poll/settle windows sized for a loaded debug build;
+  on a very slow machine settle windows (1.5-3s) could flake -- deadlines
+  for progress are 60-300s, stability samples are the only tight bounds.
+
+### Next task
+Stage 3 — migration audit: fresh-init vs upgrade paths for every schema
+version, idempotency, indexes/FKs/transactions, non-destructiveness.

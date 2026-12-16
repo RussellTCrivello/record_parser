@@ -48,11 +48,24 @@ fn excluded(patterns: &[String], name: &str, full: &str) -> bool {
 
 /// Returns (files, non-fatal errors). Permission errors are isolated so one
 /// unreadable directory never aborts the whole scan.
-pub fn discover(opts: &WalkOptions) -> Result<(Vec<PathBuf>, Vec<String>)> {
+///
+/// If `control` is given, it is polled between roots and every 256 entries:
+/// pause blocks the walk, cancel stops it early and returns the files found
+/// so far (the caller finalizes the job as cancelled; the partial count is
+/// reported truthfully in `files_seen`, never inflated to the full total).
+pub fn discover(
+    opts: &WalkOptions,
+    control: Option<&crate::pipeline::ControlState>,
+) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let mut files = Vec::new();
     let mut errors = Vec::new();
 
-    for root in &opts.roots {
+    'roots: for root in &opts.roots {
+        if let Some(c) = control {
+            if c.wait_if_paused().is_err() {
+                break 'roots;
+            }
+        }
         if !root.exists() {
             errors.push(format!("root does not exist: {}", root.display()));
             continue;
@@ -68,7 +81,16 @@ pub fn discover(opts: &WalkOptions) -> Result<(Vec<PathBuf>, Vec<String>)> {
         if opts.follow_links {
             walker = walker.follow_links(true);
         }
+        let mut seen = 0usize;
         for entry in walker {
+            seen += 1;
+            if seen % 256 == 0 {
+                if let Some(c) = control {
+                    if c.wait_if_paused().is_err() {
+                        break 'roots;
+                    }
+                }
+            }
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
