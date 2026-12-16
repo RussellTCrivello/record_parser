@@ -1,0 +1,11 @@
+/target/
+/bench/corpus/
+/bench/vaults/
+/bench/exports/
+/bench/results.json
+/bench/long_results.json
+/bench/long_corpus/
+/bench/long_vaults/
+/.index_probe_*.db
+*.db-wal
+*.db-shm

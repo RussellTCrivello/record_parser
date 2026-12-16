@@ -1,1 +1,191 @@
-# record_parser
+# datavault
+
+`datavault` is a local, storage-first Rust command-line application for discovering text files, recognizing heterogeneous records, indexing compact metadata, deduplicating repeated content, and exporting organized CSV/XLSX files on demand.
+
+The executable is `datavault` on Linux and `datavault.exe` on Windows.
+
+## Implemented capabilities
+
+- Recursive multi-root discovery with extension, include/exclude, hidden-file, symlink, and depth controls.
+- Streaming line processing with configurable read buffers, batch transactions, worker counts, and per-file error isolation.
+- Extensible recognition for URLs, domains, IPv4, IPv6, ports, emails, usernames, passwords, numeric/account identifiers, timestamps, tokens, API keys, password hashes, phone numbers, metadata, and unknown fields.
+- Colon, pipe, semicolon, comma, tab, whitespace, equals, mixed delimiters, quoted values, JSON, XML, CSV, and TSV recognition.
+- Reference, compressed-archive, and hybrid storage modes.
+- SHA-256 content fingerprints with byte-for-byte verification before content sharing.
+- Packed field references, dictionary-encoded classifications, and on-demand duplicate reporting.
+- Metadata and streaming content search with literal/regex, case-insensitive, whole-word, context, line-number, JSON, pagination, sorting, and parallel file workers.
+- On-demand CSV/XLSX export with separate field columns, selected columns, worksheet splitting, Unicode/RTL support, redaction, and retention pruning.
+- Progress reporting during scan/import/resume, including within large files.
+- Incremental ingestion, pending-job recovery, integrity verification, backup, restore, and optimization.
+- Compatibility options observed in the supplied reference binary: `--input`, `--sink`, `--status-filter`, `--buffer-kb`, `--max-line-bytes`, `--threads`, and `--include-binary`.
+- Source paths are not stored by default; records use keyed HMAC source identifiers. `--keep-source-paths` is an explicit provenance opt-in. `--max-display-bytes` caps stored non-sensitive dictionary values.
+
+No credential validation, authentication, network upload, or external recognition service is performed.
+
+## Build
+
+### Linux
+
+```sh
+cargo build --release
+./target/release/datavault --help
+cargo test
+```
+
+A C compiler is required for the bundled SQLite build. The checked-in lockfile pins versions that also compiled with Rust 1.63 during development; a current stable toolchain is recommended.
+
+### Windows 10 / Windows 11
+
+Install the MSVC Rust toolchain and Visual Studio C++ Build Tools, then run in Developer PowerShell:
+
+```powershell
+cargo build --release
+.\target\release\datavault.exe --help
+```
+
+The supplied Windows logs confirm successful release compilation and CLI help. Full runtime smoke testing on Windows remains pending. Before production use there, replace the documented non-`/dev/urandom` random fallback with an OS CSPRNG.
+
+## PowerShell quick start
+
+```powershell
+$DV = ".\target\release\datavault.exe"
+$VAULT = "C:\Users\P\Music\datavault-data"
+$SourceDir = Read-Host "Folder containing your .txt files"
+
+# Create the vault and import the records. Originals remain untouched.
+& $DV --vault $VAULT scan $SourceDir --mode reference --extensions txt
+
+# Inspect and export organized data.
+& $DV --vault $VAULT search --limit 50
+& $DV --vault $VAULT search --classification URL_EMAIL_PASSWORD --json
+& $DV --vault $VAULT export --format csv  --output ".\organized.csv"
+& $DV --vault $VAULT export --format xlsx --output ".\organized.xlsx"
+& $DV --vault $VAULT stats --storage-breakdown
+& $DV --vault $VAULT verify --integrity
+```
+
+`--vault` is the destination repository, not the input folder. The database is `$VAULT\vault.db`. Missing paths and zero-file scans return exit code 2 rather than creating empty exports. To use `datavault` without a path in the current PowerShell session:
+
+```powershell
+$env:PATH = "$PWD\target\release;$env:PATH"
+```
+
+## Organized exports
+
+Default exports are wide rather than combining everything into one `fields` value. Columns are:
+
+```text
+record_id, source, line, classification, confidence,
+url, domain, ipv4, ipv6, email, username, phone, port,
+numerical_id, account_id, timestamp, token, api_key, access_token,
+password_hash, password, metadata, unknown
+```
+
+Only categories present in the result are included. Repeated categories receive `_2`, `_3`, and so on. Sensitive columns remain `[REDACTED]`. Use `--columns` to select a subset; `--columns fields` explicitly requests the combined field list.
+
+## Worker pipeline and job control
+
+Ingestion uses a bounded producer/worker pipeline rather than an unbounded fan-out. `--threads` selects workers, `--queue-capacity` applies backpressure, and `--max-memory-mb` can further reduce the queue. `--retry-limit` requeues failed files, and `--shutdown-timeout-ms` controls how long workers are given to finish current jobs.
+
+`datavault jobs` lists live job state, files, and records. `datavault jobs --watch N` refreshes those metrics every second for N seconds. `datavault control --job ID --pause`, `--resume`, or `--cancel` updates the persistent control plane; workers poll it and pause or stop at batch boundaries. Completed, interrupted, paused, cancel-requested, and cancelled states are distinguished.
+
+## Progress and speed
+
+`scan`, `import`, and `resume` write a throttled progress line to stderr showing files completed, byte percentage, records, bytes, throughput, and current file. Updates occur per insert batch, so progress advances within large files. `--quiet` disables progress and summaries.
+
+Recognition patterns are compiled once per scan, with an ASCII fast path and Unicode patterns for non-ASCII records. Content search uses a Rayon pool across files (`--threads`) and reuses recognition results for redaction instead of tokenizing displayed lines twice.
+
+## Storage model
+
+- `source_files`: keyed source identifier by default (full path only with `--keep-source-paths`), fingerprint, size, line count, mode, and content reference.
+- `content_objects`: one verified unique byte sequence per logical source content.
+- `archive_blocks`: independently compressed 64 KiB blocks with offsets and checksums; payloads live outside SQLite.
+- `record_index`: source ID, line, byte offset, length, exact/normalized fingerprints, classification-dictionary ID, category bitmask, packed field references, confidence, and field count. There is no raw-record column.
+- `classification_dictionary`: distinct classification/tags combinations stored once.
+- `field_dictionary`: non-sensitive values dictionary-encoded once; sensitive values use keyed fingerprints and optional authenticated encryption.
+- `processing_jobs`, `processing_errors`, and `storage_statistics`: recovery and accounting.
+
+### Modes
+
+**Reference** leaves originals untouched and stores no archive payload. Retrieval seeks to the recorded source byte offset. Because path-free records cannot be retrieved from a source path, selecting reference while paths are omitted automatically uses the content-addressed archive; use `--keep-source-paths` for a true reference-only vault.
+
+**Archive** stores unique content once in independently compressed blocks. Originals are not removed.
+
+**Hybrid** retains source references and archive payloads, using an existing source as a fast path and the archive as fallback.
+
+### Migration
+
+```sh
+datavault scan /data --mode reference
+datavault compress --mode archive
+datavault compress --mode hybrid
+datavault verify --integrity
+datavault stats --storage-breakdown
+```
+
+Migrations `002_drop_unused_indexes.sql`, `003_packed_fields.sql`, and `004_compact_columns.sql` plus the Rust migrations in `db.rs` convert older vaults, remove unused/on-demand-only indexes, pack field associations, dictionary-encode classifications, drop materialized duplicate groups, remove `field_count`, `delimiter_id`, `ref_count`, `modified_ns`, and `created_at`, and reclaim free pages with `VACUUM`. No migration deletes source files. Path removal is a separate explicit operation:
+
+```sh
+datavault optimize --compact --remove-source-paths
+```
+
+## Deduplication and integrity
+
+File content uses SHA-256. A fingerprint match is only a candidate: existing content is compared byte-for-byte before references are shared. Exact and normalized record fingerprints are separate. Sharing an email, username, domain, or IP alone is not treated as proof that two complete records are duplicates.
+
+`verify --integrity` checks SQLite integrity, foreign keys, archive block checksums, reconstructed content hashes, encrypted-field authentication, and packed field dictionary references.
+
+## Security
+
+Passwords, tokens, API keys, access tokens, and password hashes are sensitive. Ordinary search and exports show `[REDACTED]`; content search redacts matches and context lines before printing. Sensitive values are not stored in plaintext. `--store-secrets` is an explicit opt-in using a SHA-256 counter-mode keystream with HMAC-SHA256 encrypt-then-MAC. This is a self-contained authenticated construction, not a vetted AEAD library; production deployments should replace it with `aes-gcm` or `ring` and a platform key manager.
+
+The vault key is generated locally and set to mode `0600` on Unix. Audit/provenance data excludes secret values. Originals are never deleted automatically.
+
+## Incremental processing and recovery
+
+Each scan creates a job. Sources remain pending until their final batch commits, so interrupted files are reprocessed instead of silently skipped. Unchanged complete files are fingerprint-checked and skipped. Content identity uses SHA-256, not modification timestamps; the current implementation still reads files to establish identity while avoiding reparsing unchanged files.
+
+## Backup and recovery
+
+```sh
+datavault backup /secure/backup-location
+datavault --vault /path/to/restored-vault restore /secure/backup-location
+datavault --vault /path/to/restored-vault verify --integrity
+```
+
+Backup checkpoints and copies the database, key, and archive tree. It is a file-level snapshot, not the SQLite Online Backup API. Restore is handled before opening a live destination connection. Keep the key available for encrypted fields.
+
+## Configuration
+
+```sh
+datavault config --list
+datavault config --set export_retention_days=7
+datavault config --get export_retention_days
+datavault export --prune
+```
+
+`export_retention_days=0` retains exports until the user removes them. Pruning occurs only when `--prune` is explicitly supplied and retention is greater than zero.
+
+## Measured storage results
+
+These are measured results from synthetic corpora, not promises for other datasets:
+
+- Small-record corpus (64 files, 35,200 records, 2,710,080 input bytes): schema v3 reference database **5,238,784 bytes**, net savings **-2,528,704 bytes (-93.31%)**. This remains negative because compact metadata and SQLite overhead exceed the small input.
+- Long-record corpus (32 files, 6,400 records, 14,780,800 input bytes): reference net savings **+10,848,640 bytes (73.40%)**; archive and hybrid **+10,817,640 bytes (73.19%)**. All modes passed integrity verification.
+- Schema v1 to v2 index pruning saved a measured **2,097,152 bytes** on the small-record corpus. Schema v3 then removed per-field rows, materialized duplicate groups, repeated classification/tag text, and on-demand-only fingerprint indexes.
+- Additional v4 measurement (fresh synthetic corpora, path-free default): a 64-file/35,200-record small corpus measured **4,993,024 database bytes + 23,937 archive bytes**; a 32-file/6,400-record long corpus measured **3,899,392 database bytes + 26,081 archive bytes**, for **+10,957,407 net bytes (about 73.6%)**. These are separate fresh measurements, not a direct comparison against the earlier corpus.
+
+The correct storage target is corpus-dependent. `stats --storage-breakdown` reports the actual input, unique content, database, index, archive, export, and net-savings values, including negative results.
+
+## Reference assessment
+
+The supplied GitHub repository contains only a 15-byte README and `record_parser.exe`, not source code. The executable was statically inspected without execution. Embedded strings identify `rusqlite 0.32.1`, `rayon 1.12.0`, `csv 1.4.0`, `rust_xlsxwriter 0.79.4`, `clap_builder 4.6.7`, and `flate2 1.1.11`, plus a `parsed_records` table storing parsed fields and `raw_line`, with indexes on `status` and `identifier_value`. That layout explains the reported database growth: raw records and parsed values are stored together per row, with additional index storage. datavault deliberately does not store `raw_line` in the database.
+
+## Remaining limitations
+
+- SQLite is implemented; PostgreSQL is not.
+- Archive blocks use measured DEFLATE compression, not Zstandard.
+- Windows release compilation and CLI help are verified; full Windows runtime testing is pending.
+- This is not a claim of complete `rg.exe` compatibility.
+- Archive-only full-text search is not implemented; archive-backed record retrieval is implemented for reclassification and integrity verification.
+- The small-record benchmark remains net-negative; no universal compression ratio or production-readiness claim is made.

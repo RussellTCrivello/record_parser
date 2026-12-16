@@ -1,0 +1,827 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, Connection};
+
+use crate::archive;
+use crate::db;
+use crate::recognize::{Analysis, Registry};
+use crate::util::*;
+use crate::walk::{self, WalkOptions};
+
+#[derive(Clone, Debug)]
+pub struct ScanConfig {
+    pub mode: Mode,
+    pub walk: WalkOptions,
+    pub threads: usize,
+    pub batch_size: usize,
+    pub buffer_kb: usize,
+    pub compression_level: u32,
+    pub store_secrets: bool,
+    pub force: bool,
+    pub custom_recognizers: bool,
+    pub progress: bool,
+    pub max_line_bytes: usize,
+    pub include_binary: bool,
+    pub no_source_paths: bool,
+    pub max_display_bytes: usize,
+    pub queue_capacity: usize,
+    pub retry_limit: usize,
+    pub shutdown_timeout_ms: u64,
+    pub max_memory_mb: usize,
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        ScanConfig {
+            mode: Mode::Reference,
+            walk: WalkOptions::default(),
+            threads: 0,
+            batch_size: 500,
+            buffer_kb: 64,
+            compression_level: 6,
+            store_secrets: false,
+            force: false,
+            custom_recognizers: false,
+            progress: true,
+            max_line_bytes: 1024 * 1024,
+            include_binary: false,
+            no_source_paths: true,
+            max_display_bytes: 256,
+            queue_capacity: 128,
+            retry_limit: 0,
+            shutdown_timeout_ms: 5000,
+            max_memory_mb: 0,
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct ScanSummary {
+    pub files_seen: usize,
+    pub files_done: usize,
+    pub files_skipped: usize,
+    pub records: usize,
+    pub errors: Vec<String>,
+    pub new_content_objects: usize,
+    pub formats: HashMap<&'static str, usize>,
+    pub warnings: HashMap<String, usize>,
+    pub retries: usize,
+    pub elapsed_ms: u128,
+}
+
+struct Draft {
+    line_no: i64,
+    byte_offset: i64,
+    length: i64,
+    analysis: Analysis,
+}
+
+fn lock<'a>(m: &'a Arc<Mutex<Connection>>) -> std::sync::MutexGuard<'a, Connection> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn progress_lock<'a>(m: &'a Arc<Mutex<Progress>>) -> std::sync::MutexGuard<'a, Progress> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn stored_source_key(path: &str, key: &[u8], no_source_paths: bool) -> String {
+    if no_source_paths {
+        format!("hmac:{}", hex(&hmac_sha256(key, path.as_bytes())))
+    } else {
+        path.to_string()
+    }
+}
+
+fn classification_id(
+    tx: &rusqlite::Transaction,
+    classification: &str,
+    tags: &str,
+) -> Result<i64> {
+    tx.execute(
+        "INSERT OR IGNORE INTO classification_dictionary(classification, tags)
+         VALUES (?1, ?2)",
+        params![classification, tags],
+    )?;
+    Ok(tx.query_row(
+        "SELECT id FROM classification_dictionary WHERE classification = ?1 AND tags = ?2",
+        params![classification, tags],
+        |r| r.get(0),
+    )?)
+}
+
+fn upsert_field(tx: &rusqlite::Transaction, f: &crate::recognize::Field) -> Result<i64> {
+    let (nonce, ct, tag): (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) =
+        match &f.encrypted {
+            Some((n, c, t)) => (Some(n.clone()), Some(c.clone()), Some(t.to_vec())),
+            None => (None, None, None),
+        };
+    tx.execute(
+        "INSERT OR IGNORE INTO field_dictionary
+         (category, value_hash, display, nonce, ciphertext, tag)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![f.category.code(), f.value_hash.to_vec(), f.display, nonce, ct, tag],
+    )?;
+    let dict_id: i64 = tx.query_row(
+        "SELECT id FROM field_dictionary WHERE category = ?1 AND value_hash = ?2",
+        params![f.category.code(), f.value_hash.to_vec()],
+        |r| r.get(0),
+    )?;
+    Ok(dict_id)
+}
+
+fn pack_analysis_fields(
+    tx: &rusqlite::Transaction,
+    analysis: &Analysis,
+) -> Result<(Vec<u8>, i64)> {
+    let mut entries = Vec::with_capacity(analysis.fields.len());
+    for f in &analysis.fields {
+        let dict_id = upsert_field(tx, f)?;
+        entries.push((f.index, dict_id, f.confidence, f.ambiguous, f.category.code()));
+    }
+    Ok(pack_fields(&entries))
+}
+
+fn insert_batch(
+    conn: &Arc<Mutex<Connection>>,
+    source_id: i64,
+    content_id: Option<i64>,
+    drafts: &[Draft],
+) -> Result<()> {
+    let mut guard = lock(conn);
+    let tx = guard.transaction()?;
+    {
+        let mut ins_record = tx.prepare(
+            "INSERT INTO record_index
+             (source_id, line_no, byte_offset, length, exact_fp, norm_fp, class_id,
+              category_mask, field_data, confidence, status, content_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+
+        for d in drafts {
+            let a = &d.analysis;
+            let class_id = classification_id(&tx, &a.classification, &a.tags.join("|"))?;
+            let (field_data, category_mask) = pack_analysis_fields(&tx, a)?;
+            let record_status = if a.tags.contains(&"INVALID") { 1 } else { 0 };
+            ins_record.execute(params![
+                source_id,
+                d.line_no,
+                d.byte_offset,
+                d.length,
+                a.exact_fp.to_vec(),
+                a.norm_fp.to_vec(),
+                class_id,
+                category_mask,
+                field_data,
+                a.confidence as i64,
+                record_status,
+                content_id,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn update_packed_record(conn: &Connection, record_id: i64, analysis: &Analysis) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let class_id = classification_id(&tx, &analysis.classification, &analysis.tags.join("|"))?;
+    let (field_data, category_mask) = pack_analysis_fields(&tx, analysis)?;
+    tx.execute(
+        "UPDATE record_index SET class_id = ?2, category_mask = ?3, field_data = ?4,
+         confidence = ?5, norm_fp = ?6, status = ?7 WHERE id = ?1",
+        params![
+            record_id,
+            class_id,
+            category_mask,
+            field_data,
+            analysis.confidence as i64,
+            analysis.norm_fp.to_vec(),
+            if analysis.tags.contains(&"INVALID") { 1 } else { 0 },
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+struct FileStat {
+    records: usize,
+    new_content: bool,
+    formats: HashMap<&'static str, usize>,
+    warnings: HashMap<String, usize>,
+}
+
+#[derive(Default)]
+struct Aggregate {
+    files: usize,
+    records: usize,
+    new_content: usize,
+    formats: HashMap<&'static str, usize>,
+    warnings: HashMap<String, usize>,
+}
+
+struct Progress {
+    total_files: usize,
+    total_bytes: u64,
+    files_done: usize,
+    records: usize,
+    bytes_done: u64,
+    current: String,
+    started: Instant,
+    last_print: Instant,
+    enabled: bool,
+    finished: bool,
+    conn: Option<Arc<Mutex<Connection>>>,
+    job_id: i64,
+}
+
+impl Progress {
+    fn new(
+        total_files: usize,
+        total_bytes: u64,
+        enabled: bool,
+        conn: Option<Arc<Mutex<Connection>>>,
+        job_id: i64,
+    ) -> Self {
+        Progress {
+            total_files,
+            total_bytes,
+            files_done: 0,
+            records: 0,
+            bytes_done: 0,
+            current: String::new(),
+            started: Instant::now(),
+            last_print: Instant::now() - Duration::from_millis(600),
+            enabled,
+            finished: false,
+            conn,
+            job_id,
+        }
+    }
+
+    fn start_file(&mut self, path: &Path) {
+        self.current = path.to_string_lossy().into_owned();
+        self.maybe_print(false);
+    }
+
+    fn add_records(&mut self, records: usize, bytes: u64) {
+        self.records += records;
+        self.bytes_done = self.bytes_done.saturating_add(bytes);
+        self.maybe_print(false);
+    }
+
+    fn finish_file(&mut self, path: &Path) {
+        self.files_done += 1;
+        self.current = path.to_string_lossy().into_owned();
+        self.maybe_print(false);
+    }
+
+    fn finish(&mut self) {
+        if self.enabled && !self.finished && self.total_files > 0 {
+            self.print();
+            self.finished = true;
+            eprintln!();
+        }
+    }
+
+    fn maybe_print(&mut self, force: bool) {
+        if self.enabled && (force || self.last_print.elapsed() >= Duration::from_millis(500)) {
+            self.print();
+        }
+    }
+
+    fn print(&mut self) {
+        let percent = if self.total_bytes > 0 {
+            (self.bytes_done as f64 / self.total_bytes as f64 * 100.0).min(100.0)
+        } else if self.total_files > 0 {
+            self.files_done as f64 / self.total_files as f64 * 100.0
+        } else {
+            100.0
+        };
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let rate = if elapsed > 0.001 {
+            self.bytes_done as f64 / elapsed
+        } else {
+            0.0
+        };
+        let current = if self.current.chars().count() > 48 {
+            format!("...{}", self.current.chars().rev().take(45).collect::<String>().chars().rev().collect::<String>())
+        } else {
+            self.current.clone()
+        };
+        eprint!(
+            "\rscan progress: {}/{} files ({:.1}%) | {} records | {} / {} | {} | {}",
+            self.files_done,
+            self.total_files,
+            percent,
+            self.records,
+            progress_bytes(self.bytes_done),
+            progress_bytes(self.total_bytes),
+            format!("{}/s", progress_bytes(rate as u64)),
+            current
+        );
+        let _ = std::io::stderr().flush();
+        self.write_job_metrics();
+        self.last_print = Instant::now();
+    }
+
+    fn write_job_metrics(&self) {
+        let conn = match &self.conn {
+            Some(c) => c,
+            None => return,
+        };
+        let _ = conn.lock().unwrap_or_else(|e| e.into_inner()).execute(
+            "UPDATE processing_jobs SET files_done = ?2, records_done = ?3 WHERE id = ?1",
+            params![self.job_id, self.files_done as i64, self.records as i64],
+        );
+    }
+}
+
+fn progress_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn process_file(
+    conn: &Arc<Mutex<Connection>>,
+    vault_root: &Path,
+    key: &[u8],
+    registry: &Registry,
+    path: &Path,
+    fp: [u8; 32],
+    cfg: &ScanConfig,
+    job_id: i64,
+    progress: &Arc<Mutex<Progress>>,
+    control: &crate::pipeline::ControlState,
+) -> Result<FileStat> {
+    let path_str = path.to_string_lossy().into_owned();
+    progress_lock(progress).start_file(path);
+    control.wait_if_paused()?;
+    if !cfg.include_binary {
+        let mut probe_file = File::open(path)?;
+        let mut probe = [0u8; 8192];
+        let n = probe_file.read(&mut probe)?;
+        if probe[..n].contains(&0) {
+            let mut warnings = HashMap::new();
+            warnings.insert("binary file skipped (use --include-binary to process)".to_string(), 1);
+            progress_lock(progress).finish_file(path);
+            return Ok(FileStat {
+                records: 0,
+                new_content: false,
+                formats: HashMap::new(),
+                warnings,
+            });
+        }
+    }
+    let stored_path = stored_source_key(&path_str, key, cfg.no_source_paths);
+    let (content_id, created) = {
+        let guard = lock(conn);
+        archive::put_content(&guard, vault_root, path, cfg.mode, cfg.compression_level, !cfg.no_source_paths)?
+    };
+
+    let guard = lock(conn);
+    let existing: Option<(i64, i64)> = guard
+        .query_row(
+            "SELECT id, status FROM source_files WHERE path = ?1",
+            params![stored_path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    if let Some((sid, _)) = existing {
+        guard.execute(
+            "DELETE FROM record_fields WHERE record_id IN
+             (SELECT id FROM record_index WHERE source_id = ?1)",
+            params![sid],
+        )?;
+        guard.execute("DELETE FROM record_index WHERE source_id = ?1", params![sid])?;
+        guard.execute(
+            "UPDATE source_files SET fingerprint = ?2, size_bytes = ?3, mode = ?4,
+             content_id = ?5, indexed_at = ?6, status = 2, job_id = ?7 WHERE id = ?1",
+            params![sid, fp.to_vec(), file_size(path) as i64, cfg.mode.code(), content_id, now(), job_id],
+        )?;
+    } else {
+        guard.execute(
+            "INSERT INTO source_files
+             (path, fingerprint, size_bytes, mode, content_id, indexed_at, status, job_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 2, ?7)",
+            params![stored_path, fp.to_vec(), file_size(path) as i64, cfg.mode.code(), content_id, now(), job_id],
+        )?;
+    }
+    let source_id: i64 = guard.query_row(
+        "SELECT id FROM source_files WHERE path = ?1",
+        params![stored_path],
+        |r| r.get(0),
+    )?;
+    drop(guard);
+
+    let mut reader = BufReader::with_capacity(cfg.buffer_kb.max(1) * 1024, File::open(path)?);
+    let mut buf = Vec::new();
+    let mut offset: i64 = 0;
+    let mut line_no: i64 = 0;
+    let mut batch: Vec<Draft> = Vec::with_capacity(cfg.batch_size);
+    let mut total = 0usize;
+    let mut formats: HashMap<&'static str, usize> = HashMap::new();
+    let mut warnings: HashMap<String, usize> = HashMap::new();
+    let mut progress_offset: i64 = 0;
+    let cid = if cfg.mode.stores_payload() { Some(content_id) } else { None };
+
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        let raw_len = buf.len() as i64;
+        while buf.last().map(|b| *b == b'\n' || *b == b'\r').unwrap_or(false) {
+            buf.pop();
+        }
+        let line = read_lossy(&buf);
+        if line.trim().is_empty() {
+            offset += raw_len;
+            continue;
+        }
+        let analysis = if cfg.max_line_bytes > 0 && buf.len() > cfg.max_line_bytes {
+            crate::recognize::oversized_analysis(&line)
+        } else {
+            registry.analyze(&line, key, cfg.store_secrets)
+        };
+        *formats.entry(analysis.format).or_insert(0) += 1;
+        for warning in &analysis.warnings {
+            *warnings.entry(warning.clone()).or_insert(0) += 1;
+        }
+        batch.push(Draft {
+            line_no,
+            byte_offset: offset,
+            length: line.len() as i64,
+            analysis,
+        });
+        if batch.len() >= cfg.batch_size {
+            control.wait_if_paused()?;
+            let count = batch.len();
+            total += count;
+            insert_batch(conn, source_id, cid, &batch)?;
+            batch.clear();
+            let next_offset = offset + raw_len;
+            progress_lock(progress).add_records(count, (next_offset - progress_offset) as u64);
+            progress_offset = next_offset;
+        }
+        offset += raw_len;
+    }
+    if !batch.is_empty() {
+        let count = batch.len();
+        total += count;
+        insert_batch(conn, source_id, cid, &batch)?;
+        batch.clear();
+        progress_lock(progress).add_records(count, (offset - progress_offset) as u64);
+        progress_offset = offset;
+    }
+    if progress_offset < offset {
+        progress_lock(progress).add_records(0, (offset - progress_offset) as u64);
+    }
+    progress_lock(progress).finish_file(path);
+
+    {
+        let guard = lock(conn);
+        guard.execute(
+            "UPDATE source_files SET line_count = ?2, status = 0 WHERE id = ?1",
+            params![source_id, line_no],
+        )?;
+    }
+    Ok(FileStat { records: total, new_content: created, formats, warnings })
+}
+
+#[derive(Default, Debug)]
+pub struct DuplicateSummary {
+    pub file_groups: usize,
+    pub exact_groups: usize,
+    pub normalized_groups: usize,
+    pub exact_duplicate_records: usize,
+    pub normalized_duplicate_records: usize,
+}
+
+fn grouped_count(conn: &Connection, table: &str, column: &str) -> Result<(usize, usize)> {
+    let sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(n), 0) FROM (
+             SELECT COUNT(*) AS n FROM {} GROUP BY {} HAVING COUNT(*) > 1
+         )",
+        table, column
+    );
+    let (groups, members) = conn.query_row(&sql, [], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    Ok((groups as usize, members as usize))
+}
+
+/// Duplicate groups are computed on demand, not materialized into a second
+/// fingerprint table. This avoids storing every fingerprint twice.
+pub fn duplicate_summary(conn: &Connection) -> Result<DuplicateSummary> {
+    let (file_groups, _) = grouped_count(conn, "source_files", "fingerprint")?;
+    let (exact_groups, exact_members) = grouped_count(conn, "record_index", "exact_fp")?;
+    let (normalized_groups, normalized_members) = grouped_count(conn, "record_index", "norm_fp")?;
+    Ok(DuplicateSummary {
+        file_groups,
+        exact_groups,
+        normalized_groups,
+        exact_duplicate_records: exact_members,
+        normalized_duplicate_records: normalized_members,
+    })
+}
+
+fn effective_queue_capacity(cfg: &ScanConfig) -> usize {
+    let base = cfg.queue_capacity.max(1);
+    if cfg.max_memory_mb == 0 {
+        return base;
+    }
+    let by_memory = (cfg.max_memory_mb.max(1) * 1024 * 1024 / 65_536).max(1);
+    base.min(by_memory)
+}
+
+pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummary> {
+    let started = std::time::Instant::now();
+    let (files, walk_errors) = walk::discover(&cfg.walk)?;
+
+    let scan_conn = Connection::open(vault.db_path())?;
+    db::pragmas(&scan_conn)?;
+    db::set_meta(&scan_conn, "no_source_paths", if cfg.no_source_paths { "1" } else { "0" })?;
+    db::set_meta(&scan_conn, "max_display_bytes", &cfg.max_display_bytes.to_string())?;
+    let shared = Arc::new(Mutex::new(scan_conn));
+    let mut registry = Registry::new()?;
+    if cfg.custom_recognizers {
+        registry.register(Box::new(crate::recognize::DemoRecognizer));
+    }
+
+    let job_id = {
+        let guard = lock(&shared);
+        guard.execute(
+            "INSERT INTO processing_jobs(kind, root, mode, started_at, state)
+             VALUES ('scan', ?1, ?2, ?3, 0)",
+            params![
+                cfg.walk.roots.first().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                cfg.mode.code(),
+                now()
+            ],
+        )?;
+        guard.last_insert_rowid()
+    };
+
+    // Incremental: skip files whose content fingerprint is unchanged.
+    let mut changed: Vec<(PathBuf, [u8; 32])> = Vec::new();
+    let mut skipped = 0usize;
+    {
+        let guard = lock(&shared);
+        for path in &files {
+            let actual_path = path.to_string_lossy().into_owned();
+            let ps = stored_source_key(&actual_path, &vault.key, cfg.no_source_paths);
+            let fp = match archive::hash_file(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    guard.execute(
+                        "INSERT INTO processing_errors(job_id, path, line_no, error_kind, created_at)
+                         VALUES (?1, ?2, NULL, ?3, ?4)",
+                        params![job_id, ps, format!("hash: {}", e), now()],
+                    )?;
+                    continue;
+                }
+            };
+            let existing: Option<(Vec<u8>, i64, i64)> = guard
+                .query_row(
+                    "SELECT fingerprint, status, mode FROM source_files WHERE path = ?1",
+                    params![ps],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+            let unchanged = existing.as_ref().map(|(old, status, mode)| {
+                old.as_slice() == fp.as_slice() && *status == 0 && *mode == cfg.mode.code()
+            }).unwrap_or(false);
+            if unchanged && !cfg.force {
+                skipped += 1;
+            } else {
+                changed.push((path.clone(), fp));
+            }
+        }
+    }
+
+    let total_bytes = changed.iter().map(|(path, _)| file_size(path)).sum();
+    let progress = Arc::new(Mutex::new(Progress::new(
+        changed.len(),
+        total_bytes,
+        cfg.progress,
+        Some(shared.clone()),
+        job_id,
+    )));
+    let control = crate::pipeline::ControlState::new(Some(shared.clone()), job_id);
+    let errors = Arc::new(Mutex::new(walk_errors));
+    let totals = Arc::new(Mutex::new(Aggregate::default()));
+    let key = vault.key.clone();
+    let root = vault.root.clone();
+    let registry = Arc::new(registry);
+    let cfg = cfg.clone();
+    let pipe_cfg = crate::pipeline::PipelineConfig {
+        workers: cfg.threads,
+        queue_capacity: effective_queue_capacity(&cfg),
+        shutdown_timeout_ms: cfg.shutdown_timeout_ms,
+    };
+
+    let mut pending = changed;
+    let mut retries = 0;
+    loop {
+        let failed = Arc::new(Mutex::new(Vec::new()));
+        let process = {
+            let shared = shared.clone();
+            let root = root.clone();
+            let key = key.clone();
+            let registry = registry.clone();
+            let progress = progress.clone();
+            let errors = errors.clone();
+            let totals = totals.clone();
+            let failed = failed.clone();
+            let cfg = cfg.clone();
+            let control = control.clone();
+            move |(path, fp): (PathBuf, [u8; 32])| {
+                let res = process_file(&shared, &root, &key, &registry, &path, fp, &cfg, job_id, &progress, &control);
+                match res {
+                    Ok(stat) => {
+                        let mut t = totals.lock().unwrap_or_else(|e| e.into_inner());
+                        t.files += 1;
+                        t.records += stat.records;
+                        if stat.new_content {
+                            t.new_content += 1;
+                        }
+                        for (format, count) in stat.formats {
+                            *t.formats.entry(format).or_insert(0) += count;
+                        }
+                        for (warning, count) in stat.warnings {
+                            *t.warnings.entry(warning).or_insert(0) += count;
+                        }
+                    }
+                    Err(e) => {
+                        let mut errs = errors.lock().unwrap_or_else(|e| e.into_inner());
+                        errs.push(format!("{}: {}", path.display(), e));
+                        let guard = lock(&shared);
+                        let path_string = stored_source_key(path.to_string_lossy().as_ref(), &key, cfg.no_source_paths);
+                        let _ = guard.execute(
+                            "INSERT INTO processing_errors(job_id, path, line_no, error_kind, created_at)
+                             VALUES (?1, ?2, NULL, ?3, ?4)",
+                            params![job_id, path_string, format!("{}", e), now()],
+                        );
+                        let _ = guard.execute(
+                            "UPDATE source_files SET status = 2 WHERE path = ?1",
+                            params![path_string],
+                        );
+                        failed.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), fp));
+                        progress_lock(&progress).finish_file(&path);
+                    }
+                }
+            }
+        };
+        crate::pipeline::run(pending.clone(), pipe_cfg.clone(), control.clone(), process)?;
+        let remaining = failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if remaining.is_empty() || retries >= cfg.retry_limit || control.is_cancelled() {
+            break;
+        }
+        retries += 1;
+        pending = remaining;
+    }
+    progress_lock(&progress).finish();
+
+    let aggregate = totals.lock().unwrap_or_else(|e| e.into_inner());
+    let files_done = aggregate.files;
+    let records = aggregate.records;
+    let new_content = aggregate.new_content;
+    let formats = aggregate.formats.clone();
+    let warnings = aggregate.warnings.clone();
+    drop(aggregate);
+    {
+        let guard = lock(&shared);
+        let final_state = if control.is_cancelled() {
+            5
+        } else if errors.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            1
+        } else {
+            2
+        };
+        guard.execute(
+            "UPDATE processing_jobs SET state = ?2, finished_at = ?3, files_seen = ?4,
+             files_done = ?5, records_done = ?6 WHERE id = ?1",
+            params![job_id, final_state, now(), files.len() as i64, files_done as i64, records as i64],
+        )?;
+        db::checkpoint(&guard)?;
+    }
+
+    let errs = errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    Ok(ScanSummary {
+        files_seen: files.len(),
+        files_done,
+        files_skipped: skipped,
+        records,
+        errors: errs,
+        new_content_objects: new_content,
+        formats,
+        warnings,
+        retries,
+        elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
+pub fn resume(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummary> {
+    let pending: Vec<String> = {
+        let mut stmt = vault.conn.prepare(
+            "SELECT DISTINCT root FROM processing_jobs
+             WHERE state != 1 AND root IS NOT NULL AND root != ''",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        rows
+    };
+    let mut cfg2 = cfg.clone();
+    if !pending.is_empty() && cfg2.walk.roots.is_empty() {
+        cfg2.walk.roots = pending.into_iter().map(PathBuf::from).collect();
+    }
+    run_scan(vault, &cfg2)
+}
+
+pub fn duplicate_report(vault: &crate::db::Vault) -> Result<DuplicateSummary> {
+    duplicate_summary(&vault.conn)
+}
+
+pub fn reclassify(vault: &crate::db::Vault, limit: usize, store_secrets: bool) -> Result<usize> {
+    let registry = Registry::new()?;
+    let max_display = db::get_meta(&vault.conn, "max_display_bytes")?
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256);
+    let rows: Vec<(i64, String, i64, i64, i64, i64, Option<i64>)> = {
+        let mut stmt = vault.conn.prepare(
+            "SELECT r.id, s.path, r.byte_offset, r.length, r.class_id, s.mode, r.content_id
+             FROM record_index r JOIN source_files s ON s.id = r.source_id
+             ORDER BY r.id LIMIT ?1",
+        )?;
+        let collected = stmt.query_map(params![limit as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+        collected
+    };
+    let mut count = 0;
+    for (rid, path, offset, length, _class, mode_code, content_id) in rows {
+        let line = match archive::retrieve_line(
+            &vault.conn, &vault.root, &path, Mode::from_code(mode_code), content_id, offset, length,
+        ) {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        let analysis = registry.analyze_with_limit(&line, &vault.key, store_secrets, max_display);
+        update_packed_record(&vault.conn, rid, &analysis)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub fn migrate_to_archive(vault: &crate::db::Vault, target: Mode, level: u32) -> Result<usize> {
+    let no_paths = db::get_meta(&vault.conn, "no_source_paths")?
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = vault.conn.prepare(
+            "SELECT id, path FROM source_files WHERE mode = 0 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        rows
+    };
+    let mut migrated = 0;
+    for (id, path) in rows {
+        let p = Path::new(&path);
+        if !p.exists() {
+            continue;
+        }
+        let (content_id, _) = archive::put_content(&vault.conn, &vault.root, p, target, level, !no_paths)?;
+        vault.conn.execute(
+            "UPDATE source_files SET mode = ?2, content_id = ?3 WHERE id = ?1",
+            params![id, target.code(), content_id],
+        )?;
+        vault.conn.execute(
+            "UPDATE record_index SET content_id = ?2 WHERE source_id = ?1",
+            params![id, content_id],
+        )?;
+        migrated += 1;
+    }
+    db::checkpoint(&vault.conn)?;
+    Ok(migrated)
+}
+
+pub fn index_maintenance(vault: &crate::db::Vault) -> Result<()> {
+    vault.conn.execute_batch("ANALYZE; PRAGMA optimize;")?;
+    db::checkpoint(&vault.conn)?;
+    Ok(())
+}

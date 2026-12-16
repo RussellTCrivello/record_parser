@@ -1,0 +1,14 @@
+[package]
+name="datavault"
+version="0.1.0"
+edition="2021"
+description="Storage-first, deduplicating record index with on-demand exports"
+[dependencies]
+clap={version="=3.2.25",features=["derive"]}
+rayon="=1.10.0"
+rusqlite={version="=0.28.0",features=["bundled"]}
+csv="=1.1.6"
+zip={version="=0.6.6",default-features=false,features=["deflate"]}
+flate2="=1.0.28"
+regex="=1.7.3"
+walkdir="=2.3.2"
