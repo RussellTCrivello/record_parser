@@ -886,8 +886,7 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
     let formats = aggregate.formats.clone();
     let warnings = aggregate.warnings.clone();
     drop(aggregate);
-    let mut cancelled = false;
-    {
+    let cancelled = {
         let guard = lock(&shared);
         let final_state = if control.is_cancelled() {
             5
@@ -896,7 +895,6 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
         } else {
             2
         };
-        cancelled = final_state == 5;
         guard.execute(
             "UPDATE processing_jobs SET state = ?2, finished_at = ?3, files_seen = ?4,
              files_done = ?5, records_done = ?6 WHERE id = ?1",
@@ -907,7 +905,8 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
             job_id, final_state, files.len(), files_done, records, new_content, retries
         ));
         db::checkpoint(&guard)?;
-    }
+        final_state == 5
+    };
 
     let errs = errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
