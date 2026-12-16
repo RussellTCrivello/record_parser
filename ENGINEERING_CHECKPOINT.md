@@ -259,3 +259,68 @@ finished_at NULL, state != done; rescan recovers exactly).
 ### Next task
 Stage 3 — migration audit: fresh-init vs upgrade paths for every schema
 version, idempotency, indexes/FKs/transactions, non-destructiveness.
+
+## Update 2026-12-16 (session 3): Stage 3 migration audit — map done, execution next
+
+### Upgrade machinery (src/db.rs, read in full)
+- `init_schema`: no `record_index` -> execute 001 (all CREATE TABLE/INDEX
+  IF NOT EXISTS), set schema_version=4. Else read meta schema_version
+  (missing/unparseable -> 1): `<3` runs 002+003 then `migrate_v3`
+  (single tx; adds class_id/category_mask/field_data behind
+  column_exists; dictionary-encodes classification/tags if present;
+  packs record_fields into field_data if present, then drops it; drops
+  duplicate_groups; drops classification/tags columns; VACUUM after
+  commit). `<4` runs `migrate_v4` (004 indexes in autocommit; FK OFF;
+  one tx of guarded table rebuilds dropping created_at / modified_ns /
+  ref_count / field_count+delimiter_id; commit; FK ON; VACUUM).
+- `ensure_indexes` (9 indexes, IF NOT EXISTS) runs on EVERY open --
+  read commands (jobs/stats) therefore also write if indexes are missing.
+- 001 final schema (10 tables) vs source SQL cross-checked: every
+  CREATE in src is in db.rs (above) or stats.rs scratch-copy DROP INDEX
+  by idx_% prefix. 002's dropped-index names are reconstructions guarded
+  by IF EXISTS (unknowable for real v1 DBs; harmless if wrong).
+
+### Defect candidates to prove/disprove with fixtures (Stage 3 execution)
+1. `storage_statistics` is created ONLY by 001 (fresh). Upgrade paths
+   (002/003/004, migrate_v3/v4) never create it -- an upgraded pre-v4 DB
+   that lacks it would fail `stats --persist`. Same question for
+   `archive_blocks`/`processing_errors` on hypothetical v1 shapes.
+2. migrate_v3 ADD COLUMN class_id ... DEFAULT 0: rows in a DB that has
+   the packed columns but no text `classification` keep class_id=0,
+   which references no dictionary row (latent FK violation; SQLite does
+   not validate pre-existing rows on ADD COLUMN). Check with
+   PRAGMA foreign_key_check after upgrade.
+3. migrate_v3 classification loop SELECTs `tags` guarded only by the
+   `classification` column check -- a shape with classification but no
+   tags would abort the migration (tx rollback = safe, but open fails).
+4. Downgrade/inconsistency: meta says 4 but tables are v1-shaped -> no
+   migration runs; later SQL errors surface far from the cause.
+
+### Stage 3 test matrix (execute next turn before any fix)
+Fixtures via python sqlite3, each opened with the real binary
+(`datavault --vault DIR stats` opens + migrates):
+  (a) empty DB file; (b) meta-only DB; (c) v1-shaped DB WITH data
+  (classification/tags text, record_fields + field_dictionary rows,
+  duplicate_groups, created_at/modified_ns/ref_count/field_count/de-
+  limiter_id columns present, archive_blocks/processing_errors/
+  storage_statistics absent); (d) v2-shaped (version=2, packed columns
+  present, class_id=0 rows); (e) v3-shaped (version=3); (f) v4-shaped
+  with schema_version row deleted; (g) fresh vault via scan (control).
+Assertions per fixture: opens OK or fails loudly (never silently
+half-migrates), schema_version=4 after, row counts preserved,
+integrity_check=ok, foreign_key_check=0 (or candidate #2 evidenced),
+final sqlite_master schema IDENTICAL across all paths incl. fresh (001),
+second open idempotent (schema dump byte-identical), `stats --persist`
+works post-upgrade (candidate #1), `verify` runs, and a search/classify
+smoke on upgraded data. Fix only what fixtures prove broken (likely:
+add IF NOT EXISTS creates to 004 for missing tables; check class_id=0
+handling), each fix re-verified by the same fixture.
+Uncertainty to document in final report: exact v1/v2 shapes are
+reconstructed from migration-code expectations, not from surviving
+originals -- compatibility is verified against those expectations.
+
+### Next task
+Stage 3 fixture execution + any proven migration fixes, then Stage 4
+dependency audit (incl. regex/regex-syntax AOSP provenance + stub
+policy), Stage 5 source review (export.rs/recognize.rs/README -- still
+unread), Stage 6 benchmarks, Stage 7 clean extraction, Stage 8 report.
