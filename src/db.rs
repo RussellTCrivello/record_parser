@@ -91,8 +91,40 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 /// Convert v1/v2 rows to packed field references and dictionary-encoded
 /// classification/tags. This is a one-time format migration; it is idempotent
 /// and runs only when schema_version < 3.
+/// Final index set, identical to migrations/004_compact_columns.sql.
+/// Table rebuilds in migrate_v4 drop the rebuilt table (and its indexes),
+/// so init_schema re-creates this set on every open. IF NOT EXISTS makes it
+/// a no-op for databases that already have the indexes.
+fn ensure_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_ri_source ON record_index(source_id);
+         CREATE INDEX IF NOT EXISTS idx_ri_exact ON record_index(exact_fp);
+         CREATE INDEX IF NOT EXISTS idx_ri_norm ON record_index(norm_fp);
+         CREATE INDEX IF NOT EXISTS idx_ri_class ON record_index(class_id);
+         CREATE INDEX IF NOT EXISTS idx_cd_classification ON classification_dictionary(classification);
+         CREATE INDEX IF NOT EXISTS idx_sf_fingerprint ON source_files(fingerprint);
+         CREATE INDEX IF NOT EXISTS idx_co_fingerprint ON content_objects(fingerprint);
+         CREATE INDEX IF NOT EXISTS idx_ab_content ON archive_blocks(content_id, ordinal);
+         CREATE INDEX IF NOT EXISTS idx_pe_job ON processing_errors(job_id);",
+    )?;
+    Ok(())
+}
+
 fn migrate_v3(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
+
+    // Packed-field columns must exist before the UPDATEs below. Add them
+    // behind column_exists checks: a bare ALTER .. ADD COLUMN fails if the
+    // column is already present (early builds varied).
+    if !column_exists(&tx, "record_index", "class_id")? {
+        tx.execute_batch("ALTER TABLE record_index ADD COLUMN class_id INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !column_exists(&tx, "record_index", "category_mask")? {
+        tx.execute_batch("ALTER TABLE record_index ADD COLUMN category_mask INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !column_exists(&tx, "record_index", "field_data")? {
+        tx.execute_batch("ALTER TABLE record_index ADD COLUMN field_data BLOB NOT NULL DEFAULT x''")?;
+    }
 
     if column_exists(&tx, "record_index", "classification")? {
         let rows: Vec<(i64, String, String)> = {
@@ -346,6 +378,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "INSERT OR IGNORE INTO meta(key, value) VALUES ('max_display_bytes', '256')",
         [],
     )?;
+    ensure_indexes(conn)?;
     Ok(())
 }
 

@@ -58,28 +58,37 @@ impl ControlState {
     }
 
     fn refresh(&self) {
-        let (lock, _) = &*self.inner;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.last_refresh.elapsed() < Duration::from_millis(400) {
-            return;
-        }
-        inner.last_refresh = Instant::now();
-        let conn = match inner.conn.clone() {
-            Some(c) => c,
-            None => return,
+        // Lock-order rule: the control mutex is never held while locking the
+        // database connection. Snapshot what the query needs, drop the lock,
+        // query, then re-acquire to apply the result. (Holding the control
+        // lock across the query deadlocked against workers that held the
+        // connection lock while waiting for progress/control state.)
+        let (conn, job_id) = {
+            let (lock, _) = &*self.inner;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.last_refresh.elapsed() < Duration::from_millis(400) {
+                return;
+            }
+            inner.last_refresh = Instant::now();
+            match inner.conn.clone() {
+                Some(c) => (c, inner.job_id),
+                None => return,
+            }
         };
         let state: Option<i64> = conn
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .query_row(
                 "SELECT state FROM processing_jobs WHERE id = ?1",
-                params![inner.job_id],
+                params![job_id],
                 |r| r.get(0),
             )
             .ok();
+        let (lock, _) = &*self.inner;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         match state {
             Some(3) => inner.paused = true,
-            Some(4) => {
+            Some(4) | Some(5) => {
                 inner.cancel = true;
                 inner.paused = false;
             }
@@ -129,6 +138,8 @@ where
     let (sender, receiver) = sync_channel::<(PathBuf, [u8; 32])>(config.queue_capacity.max(1));
     let receiver = Arc::new(Mutex::new(receiver));
     let active = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(AtomicUsize::new(0));
+    let discarded = Arc::new(AtomicUsize::new(0));
     let worker_count = if config.workers == 0 { 4 } else { config.workers };
     let mut handles = Vec::new();
 
@@ -137,6 +148,8 @@ where
         let worker = worker.clone();
         let control = control.clone();
         let active = active.clone();
+        let received = received.clone();
+        let discarded = discarded.clone();
         handles.push(thread::Builder::new().spawn(move || {
             loop {
                 if control.is_cancelled() {
@@ -147,8 +160,12 @@ where
                     Ok(value) => value,
                     Err(_) => break,
                 };
+                received.fetch_add(1, Ordering::Relaxed);
                 active.fetch_add(1, Ordering::Relaxed);
                 if control.wait_if_paused().is_err() {
+                    // Cancelled after receiving this job: account it as
+                    // discarded (never silently lost) and stop consuming.
+                    discarded.fetch_add(1, Ordering::Relaxed);
                     active.fetch_sub(1, Ordering::Relaxed);
                     break;
                 }
@@ -158,6 +175,16 @@ where
         })?);
     }
 
+    // The producing thread must not keep a Receiver clone alive: if every
+    // worker exits (e.g. cancellation) while the producer is blocked in
+    // `send` on a full queue, the channel would never disconnect and the
+    // blocked send would hang forever. Dropping our clone here means the
+    // Receiver is owned only by workers, so their exit disconnects the
+    // channel and unblocks the producer with an error.
+    drop(receiver);
+
+    let submitted_total = jobs.len();
+    let mut submitted = 0usize;
     for (path, fingerprint) in jobs {
         if control.is_cancelled() {
             break;
@@ -165,6 +192,16 @@ where
         if sender.send((path, fingerprint)).is_err() {
             break;
         }
+        submitted += 1;
+    }
+    if crate::ingest::trace_enabled() {
+        eprintln!(
+            "[trace] pipeline_producer submitted={}/{} received={} active={}",
+            submitted,
+            submitted_total,
+            received.load(Ordering::Relaxed),
+            active.load(Ordering::Relaxed)
+        );
     }
     drop(sender);
 
@@ -177,6 +214,19 @@ where
     }
     for handle in handles {
         let _ = handle.join();
+    }
+    if crate::ingest::trace_enabled() {
+        let recv = received.load(Ordering::Relaxed);
+        let disc = discarded.load(Ordering::Relaxed);
+        eprintln!(
+            "[trace] pipeline_done submitted={}/{} received={} discarded_after_recv={} handed_to_worker={} left_in_queue={}",
+            submitted,
+            submitted_total,
+            recv,
+            disc,
+            recv.saturating_sub(disc),
+            submitted.saturating_sub(recv)
+        );
     }
     Ok(())
 }
