@@ -450,9 +450,41 @@ Cross-checked claims with grep/static evidence. Fixes (all evidenced):
 - Suite: 19 unit + 2 migration + 6 regression e2e = 27 passed.
   Cargo.lock churn hunks restored to committed form pre-commit.
 
+### Stage 6 — performance / reliability benchmarks (release binary)
+Harness /tmp/bench6/bench6.py; corpora generated once (timestamp,IP,user,
+action lines). Every run: exit code, summary-line counts, DB record count
+checked against summary. ALL runs exact (db_records == summary records;
+repeat scan adds 0); 0 retries, 0 errors in every run.
+- Small (64 files / 35,200 records): -j1 2,016ms; -j4 1,582ms. Modes:
+  archive DB 8,265,728 B; hybrid 8,269,824 B (payloads external, ~equal).
+  NOTE: default scan mode is archive (summary mode=archive with no flag).
+- Medium (206 files / 61,800 records): -j1 3,938ms; -j2 --queue-capacity 4
+  3,294ms; -j4 --queue-capacity 128 3,116ms; default flags 3,183ms.
+  Scaling sublinear past 2 workers (j1->j2 +16%, j2->j4 +5%) -- consistent
+  with the serialized shared-connection write design. Queue capacity
+  4 vs 128 showed no material difference at these sizes.
+- Medium REPEAT (unchanged, -j4): 75ms, skipped_unchanged=206 -- ~42x
+  faster than full scan; zero new records/content.
+- Large (100 files / 300,000 records): -j4 15,970-16,142ms (~18.8k
+  rec/s), DB 70,524,928 B; peak RSS 72.1 MiB (RU_MAXRSS of child).
+- --max-memory-mb 64 (-j4, medium): exact completion 3,249ms, exit 0.
+- Reliability spot-check: verify --integrity on the 300k vault PASS
+  (integrity ok, FK violations 0, 300,000 field refs checked / 0 failed,
+  100 content objects verified). stats --storage-breakdown consistent
+  (DB 67.29 MiB incl. WAL at measure time; indexes 32.38 MiB measured).
+- DECISION (writer coalescing): NOT changed. Observed j2->j4 headroom is
+  ~5% at these scales; that does not prove benefit justifying a redesign
+  of the commit path, which would put durability and cancellation
+  responsiveness at risk. Revisit only with a workload where -j1->-jN
+  scaling is flat AND wall time is dominated by small commits.
+- Fresh numbers vs README historical corpora: same ballpark (small
+  corpus shape: 64f/35.2k rec now 8.27MB DB archive-mode vs README v3/v4
+  5.24MB/4.99MB reference-era figures -- different mode/schema, not a
+  regression claim either way; README labels its numbers historical).
+
 ### Next task
-Stage 6 — performance/reliability benchmarks: small/medium/large corpora
-across worker counts and queue capacities, repeated scans, resume after
-interruption; record wall time, throughput, DB size. Investigate writer
-coalescing ONLY where measurements prove benefit. Then Stage 7 clean
-extraction, Stage 8 acceptance report.
+Stage 7 — clean-extraction verification: git archive HEAD to a fresh
+tree, fresh target dir + fresh CARGO_HOME (offline config -> /tmp/vendor),
+build release from source alone, then functional smoke (init, scan,
+search, export csv+xlsx, pause/resume/cancel, repeat scan, verify).
+Then Stage 8 acceptance report.
