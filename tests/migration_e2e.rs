@@ -104,6 +104,19 @@ fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
     rows.collect::<Result<_, _>>().unwrap()
 }
 
+fn index_set(conn: &Connection) -> Vec<(String, String)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, tbl_name FROM sqlite_master
+             WHERE type='index' AND sql IS NOT NULL ORDER BY name",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
 fn schema_version(conn: &Connection) -> String {
     conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| {
         r.get(0)
@@ -111,8 +124,8 @@ fn schema_version(conn: &Connection) -> String {
     .unwrap()
 }
 
-/// Reference table/column sets from a binary-created fresh vault.
-fn fresh_schema(tmp: &TempDir) -> (Vec<String>, Vec<String>) {
+/// Reference table/column/index sets from a binary-created fresh vault.
+fn fresh_schema(tmp: &TempDir) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
     let corpus = tmp.path().join("ref-corpus");
     fs::create_dir_all(&corpus).unwrap();
     fs::write(
@@ -127,10 +140,16 @@ fn fresh_schema(tmp: &TempDir) -> (Vec<String>, Vec<String>) {
     (
         table_names(&conn),
         table_columns(&conn, "record_index"),
+        index_set(&conn),
     )
 }
 
-fn assert_schema_matches_fresh(conn: &Connection, fresh_tables: &[String], fresh_cols: &[String]) {
+fn assert_schema_matches_fresh(
+    conn: &Connection,
+    fresh_tables: &[String],
+    fresh_cols: &[String],
+    fresh_indexes: &[(String, String)],
+) {
     assert_eq!(
         &table_names(conn),
         fresh_tables,
@@ -140,6 +159,11 @@ fn assert_schema_matches_fresh(conn: &Connection, fresh_tables: &[String], fresh
         &table_columns(conn, "record_index"),
         fresh_cols,
         "upgraded record_index columns must match fresh"
+    );
+    assert_eq!(
+        &index_set(conn),
+        fresh_indexes,
+        "upgraded index set must match fresh (name, table) pairs"
     );
 }
 
@@ -202,13 +226,13 @@ fn v1_shaped_db_upgrades_opens_and_preserves_data() {
     drop(conn);
 
     // The upgrade itself: any vault-opening command triggers it.
-    let (fresh_tables, fresh_cols) = fresh_schema(&tmp);
+    let (fresh_tables, fresh_cols, fresh_indexes) = fresh_schema(&tmp);
     let (rc, out) = run(&vault, &["stats"]);
     assert_eq!(rc, 0, "v1-shaped DB must open after upgrade: {out}");
 
     let conn = open_db(&vault);
     assert_eq!(schema_version(&conn), "4");
-    assert_schema_matches_fresh(&conn, &fresh_tables, &fresh_cols);
+    assert_schema_matches_fresh(&conn, &fresh_tables, &fresh_cols, &fresh_indexes);
     assert_eq!(fk_violations(&conn), 0, "no FK orphans after upgrade");
     // Data preserved; legacy structures converted.
     let n: i64 = conn

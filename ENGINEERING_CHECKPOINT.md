@@ -528,6 +528,59 @@ location, command, result, evidence, limitations.
   authorization); report recommends the branch is PR-ready from the
   code side, with the environmental blockers above stated precisely.
 
+### Pre-PR independent audit (after Stage 8, before any PR)
+- Remote verified: HEAD == origin/arena/5e34b5b6-record-parser ==
+  c8827a6 (expected); tree clean at audit start.
+- Complete diff 61e0bd3..HEAD reviewed file-by-file (16 files,
+  +2851/-132): Cargo.toml (test-only rusqlite dev-dep), migrations
+  001-004, db.rs (ensure_indexes, guarded v3 columns, v4 sentinel),
+  walk.rs (control polling), pipeline.rs (snapshot refresh, stats,
+  drop(receiver)), ingest.rs (snapshot progress, early-cancel finalize,
+  brief hashing locks, record_fields fix, cancelled flag), main.rs
+  (2 zero-match guards), recognize.rs (JSON decoder + test), tests,
+  README (3 corrected lines), checkpoint, ACCEPTANCE_REPORT.
+  No production-behavior surprises beyond the documented fixes.
+- Independent reruns: cargo test --offline = 27/27 pass (19+2+6,
+  0 warnings); FRESH-target offline release build PASS (52.8s);
+  /tmp/stage3.py 6/6 fixtures green (open/ver4/persist/scan/idempotent,
+  FK=0, schema diffs=0, integrity ok; verify_rc=3 on data fixtures =
+  expected dangling /data refs); fresh-vault CLI verify PASS +
+  PRAGMA foreign_key_check empty; Stage 6 spot-rerun corroborates
+  recorded numbers (medium j1 4,223ms vs recorded 3,938ms -- same
+  ballpark under different load; exact counts; sublinear scaling
+  reproduced).
+- Stub safety (audit item 6): repo tracks NO vendor dir, NO .cargo
+  config, NO path= overrides -- production builds resolve real crates
+  from crates.io normally. `cargo tree --target x86_64-unknown-linux-gnu`
+  contains zero windows-sys/hermit-abi/windows-link entries; reverse-dep
+  queries on the Linux graph print nothing; fresh-target build compiled
+  no stub artifacts. The 3 resolution-only stubs exist solely in this
+  sandbox's /tmp/vendor, referenced only by the uncommitted sandbox
+  CARGO_HOME config. They cannot silently enter a supported build.
+- Hygiene (audit item 7): tracked tree contains no target/, vaults,
+  keys, logs, or outputs; record_parser.exe pre-exists in baseline
+  61e0bd3 (not added by this work); secret-pattern scan of the full
+  diff = clean; `grep -rn unsafe src/ tests/` = none.
+- Audit hardening applied: tests/migration_e2e.rs now also asserts
+  explicit index-set equality (name, tbl_name) between upgraded and
+  fresh schemas -- previously asserted there were tables +
+  record_index columns only, with full schema diffs living solely in
+  the ephemeral /tmp harness. Reran: 2 passed. (Test-only change; the
+  acceptance report's convergence claim is unchanged and now durable.)
+- Observation, no fix (pre-existing, loud-not-silent): a DB-write
+  failure on the hash-error INSERT inside run_scan's change-detection
+  loop aborts the scan via `?`, leaving the job in state 0
+  (running/interrupted, finished_at NULL) -- recoverable by rescan
+  (resume() selects state != 1), and the CLI reports the error. Not a
+  regression introduced by this branch (same propagation pattern as
+  baseline).
+- Acceptance-report accuracy (audit item 8): classifications hold up
+  against fresh evidence; benchmark figures are honest single-run
+  measurements (corroborated within load variance); Unverified/Blocked
+  items remain exactly as stated.
+- VERDICT: PASS. PR description prepared for the user; PR NOT opened
+  (awaiting explicit authorization).
+
 ### Next task
 None outstanding in the 8-stage plan. Awaiting user decision:
 authorize PR, or direct follow-up on any Unverified/Blocked item
