@@ -65,7 +65,7 @@ impl ControlState {
         // connection lock while waiting for progress/control state.)
         let (conn, job_id) = {
             let (lock, _) = &*self.inner;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
             if inner.last_refresh.elapsed() < Duration::from_millis(400) {
                 return;
             }
