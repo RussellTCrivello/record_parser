@@ -1,0 +1,642 @@
+//! Permanent end-to-end regression tests for the scan pipeline.
+//!
+//! These drive the real `datavault` binary across processes (scan in one
+//! process, control from another), exactly like the manual reproductions
+//! that found the original defects:
+//!   * cancel with a full bounded queue hung the scan forever (producer
+//!     blocked in `send`; job stuck in `cancel_requested`);
+//!   * mid-file cancels were recorded as per-file processing errors;
+//!   * `files_seen` stayed 0 for the whole run (written only at finalize);
+//!   * reprocessing a known file failed with "no such table: record_fields";
+//!   * a scan cancelled before any file was seen was misreported as a
+//!     zero-match scan (exit 2) instead of a user-requested cancellation
+//!     (exit 0) -- a genuine zero-match scan still exits 2.
+//!
+//! Every wait is bounded: a hang regression fails the test (child killed)
+//! instead of hanging the suite. Assertions are on database state, not on
+//! console text.
+
+use rusqlite::{params, Connection};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------- helpers
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "datavault-e2e-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn sub(&self, name: &str) -> PathBuf {
+        let p = self.0.join(name);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One delimited line per record; record counts are exact by construction.
+fn write_corpus(dir: &Path, files: usize, lines_each: usize) {
+    for i in 0..files {
+        let mut content = String::with_capacity(lines_each * 48);
+        for l in 0..lines_each {
+            content.push_str(&format!(
+                "2024-01-01T00:{:02}:{:02}Z,10.0.0.1,user{},action{}\n",
+                (l / 60) % 60,
+                l % 60,
+                i,
+                l
+            ));
+        }
+        fs::write(dir.join(format!("f{i:04}.log")), content).unwrap();
+    }
+}
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_datavault")
+}
+
+struct ScanHandle {
+    child: Child,
+    _out: fs::File,
+    _err: fs::File,
+}
+
+fn spawn_scan(vault: &Path, corpus: &Path, logdir: &Path, extra: &[&str]) -> ScanHandle {
+    let out = fs::File::create(logdir.join("scan.out")).unwrap();
+    let err = fs::File::create(logdir.join("scan.err")).unwrap();
+    let child = Command::new(bin())
+        .arg("--vault")
+        .arg(vault)
+        .arg("scan")
+        .arg(corpus)
+        .args(extra)
+        .stdout(Stdio::from(out.try_clone().unwrap()))
+        .stderr(Stdio::from(err.try_clone().unwrap()))
+        .spawn()
+        .expect("spawn datavault scan");
+    ScanHandle {
+        child,
+        _out: out,
+        _err: err,
+    }
+}
+
+fn wait_exit(child: &mut Child, timeout: Duration, what: &str) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().expect("try_wait") {
+            Some(status) => return status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{what}: process did not exit within {timeout:?} (hang regression?)");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn control(vault: &Path, job_id: i64, flag: &str) {
+    let out = Command::new(bin())
+        .arg("--vault")
+        .arg(vault)
+        .arg("control")
+        .arg("--job")
+        .arg(job_id.to_string())
+        .arg(flag)
+        .output()
+        .expect("run control");
+    assert!(
+        out.status.success(),
+        "control {flag} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn db(vault: &Path) -> Connection {
+    let conn = Connection::open(vault.join("vault.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(10)).unwrap();
+    conn
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JobRow {
+    state: i64,
+    files_seen: i64,
+    files_done: i64,
+    records_done: i64,
+    finished: bool,
+}
+
+fn job_row(conn: &Connection, id: i64) -> JobRow {
+    conn.query_row(
+        "SELECT state, files_seen, files_done, records_done, finished_at IS NOT NULL
+         FROM processing_jobs WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(JobRow {
+                state: r.get(0)?,
+                files_seen: r.get(1)?,
+                files_done: r.get(2)?,
+                records_done: r.get(3)?,
+                finished: r.get(4)?,
+            })
+        },
+    )
+    .unwrap_or_else(|_| panic!("job {id} not found"))
+}
+
+fn latest_job(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COALESCE(MAX(id), 0) FROM processing_jobs", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+fn try_latest_job(conn: &Connection) -> Option<i64> {
+    conn.query_row("SELECT COALESCE(MAX(id), 0) FROM processing_jobs", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .ok()
+    .filter(|id| *id > 0)
+}
+
+fn scalar(conn: &Connection, sql: &str, ps: &[&dyn rusqlite::ToSql]) -> i64 {
+    conn.query_row(sql, rusqlite::params_from_iter(ps.iter().copied()), |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+fn count_where(conn: &Connection, sql: &str) -> i64 {
+    scalar(conn, sql, &[])
+}
+
+fn dup_groups(conn: &Connection) -> i64 {
+    count_where(
+        conn,
+        "SELECT COUNT(*) FROM (SELECT 1 FROM record_index \
+         GROUP BY source_id, line_no HAVING COUNT(*) > 1)",
+    )
+}
+
+fn integrity_ok(conn: &Connection) -> bool {
+    let s: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    s == "ok"
+}
+
+fn wait_until<F: FnMut(&Connection) -> bool>(what: &str, timeout: Duration, conn: &Connection, mut f: F) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if f(conn) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out after {timeout:?} waiting for {what}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_job_exists(vault: &Path, what: &str, timeout: Duration) -> (Connection, i64) {
+    // The scan process creates the vault directory/DB/schema asynchronously;
+    // tolerate CannotOpen / missing-table until the job row appears.
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(conn) = Connection::open(vault.join("vault.db")) {
+            let _ = conn.busy_timeout(Duration::from_secs(10));
+            if let Some(id) = try_latest_job(&conn) {
+                return (conn, id);
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out after {timeout:?} waiting for job row ({what})");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn scan_to_completion(vault: &Path, corpus: &Path, logdir: &Path, timeout: Duration) -> i64 {
+    let mut h = spawn_scan(vault, corpus, logdir, &["-j", "2", "--queue-capacity", "4"]);
+    let status = wait_exit(&mut h.child, timeout, "scan");
+    assert!(status.success(), "scan exited with {status}");
+    let conn = db(vault);
+    latest_job(&conn)
+}
+
+// ------------------------------------------------------------------- tests
+
+/// The full manual-repro cycle, permanently: pause mid-processing (count
+/// freezes), resume (progress continues), cancel (prompt clean exit, job
+/// cancelled state 5, truthful files_seen, zero spurious errors), then a
+/// fresh scan completes the vault exactly -- no duplicates, no loss.
+#[test]
+fn pause_resume_cancel_then_recovery_scan() {
+    let tmp = TempDir::new("cycle");
+    let corpus = tmp.sub("corpus");
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let files = 24usize;
+    let lines = 3000usize;
+    write_corpus(&corpus, files, lines);
+
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "2", "--queue-capacity", "4"]);
+    let (conn, job) = wait_job_exists(&vault, "scan start", Duration::from_secs(30));
+    wait_until(
+        "first files done",
+        Duration::from_secs(90),
+        &conn,
+        |c| job_row(c, job).files_done >= 2,
+    );
+
+    control(&vault, job, "--pause");
+    // Settle past the 400ms control-refresh throttle and any in-flight
+    // file completion, then prove the count is frozen while paused.
+    std::thread::sleep(Duration::from_secs(3));
+    let f1 = job_row(&conn, job).files_done;
+    std::thread::sleep(Duration::from_millis(1500));
+    let f2 = job_row(&conn, job).files_done;
+    assert_eq!(f1, f2, "files_done must freeze while paused (f1={f1}, f2={f2})");
+    assert!(f2 < files as i64, "paused mid-scan, not already complete");
+
+    control(&vault, job, "--resume");
+    wait_until(
+        "progress after resume",
+        Duration::from_secs(90),
+        &conn,
+        |c| job_row(c, job).files_done >= f2 + 2,
+    );
+
+    control(&vault, job, "--cancel");
+    let status = wait_exit(&mut h.child, Duration::from_secs(30), "cancelled scan");
+    assert!(status.success(), "cancelled scan should exit 0, got {status}");
+
+    let row = job_row(&conn, job);
+    assert_eq!(row.state, 5, "job must finalize as cancelled (state 5): {row:?}");
+    assert!(row.finished, "finished_at must be set on cancelled job");
+    assert_eq!(row.files_seen, files as i64, "files_seen checkpointed early: {row:?}");
+    assert!(row.files_done < files as i64, "cancelled job must not claim completion: {row:?}");
+    assert_eq!(
+        count_where(&conn, &format!("SELECT COUNT(*) FROM processing_errors WHERE job_id = {job}")),
+        0,
+        "mid-file cancel must not record per-file errors"
+    );
+    assert_eq!(
+        count_where(&conn, "SELECT COUNT(*) FROM source_files WHERE status = 0"),
+        row.files_done,
+        "status=ok files must match the job's files_done counter"
+    );
+
+    // Recovery: a fresh scan finishes exactly the missed work.
+    let job2 = scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(300));
+    let row2 = job_row(&conn, job2);
+    assert_eq!(row2.state, 1, "recovery scan must complete: {row2:?}");
+    assert_eq!(row2.files_seen, files as i64);
+    assert!(row2.files_done >= 1, "recovery scan must process the missed files: {row2:?}");
+    assert_eq!(
+        count_where(&conn, "SELECT COUNT(*) FROM source_files WHERE status = 0"),
+        files as i64
+    );
+    assert_eq!(
+        count_where(&conn, "SELECT COUNT(*) FROM record_index"),
+        (files * lines) as i64
+    );
+    assert_eq!(
+        count_where(&conn, "SELECT COUNT(*) FROM content_objects"),
+        files as i64
+    );
+    assert_eq!(dup_groups(&conn), 0, "no duplicate records after recovery");
+    assert_eq!(
+        count_where(&conn, &format!("SELECT COUNT(*) FROM processing_errors WHERE job_id = {job2}")),
+        0
+    );
+    assert!(integrity_ok(&conn), "integrity_check must pass after recovery");
+}
+
+/// Cancel issued at the earliest possible moment (job row just created,
+/// discovery/hashing phase): prompt exit, cancelled state, truthful
+/// partial denominator, no records, no errors -- then a full scan works.
+#[test]
+fn cancel_during_early_phases() {
+    let tmp = TempDir::new("earlycancel");
+    let corpus = tmp.sub("corpus");
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    // Many tiny files in nested dirs: discovery + hashing take real time.
+    let dirs = 40;
+    let per_dir = 75usize;
+    for d in 0..dirs {
+        let sub = corpus.join(format!("d{d:02}"));
+        fs::create_dir_all(&sub).unwrap();
+        write_corpus(&sub, per_dir, 1);
+    }
+    let total = (dirs as usize * per_dir) as i64;
+
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "2", "--queue-capacity", "4"]);
+    let (conn, job) = wait_job_exists(&vault, "job row at scan start", Duration::from_secs(30));
+    control(&vault, job, "--cancel");
+    let status = wait_exit(&mut h.child, Duration::from_secs(30), "early-cancelled scan");
+    assert!(status.success(), "early cancel should exit 0, got {status}");
+
+    let row = job_row(&conn, job);
+    assert_eq!(row.state, 5, "early cancel finalizes cancelled: {row:?}");
+    assert!(row.finished);
+    assert!(row.files_seen <= total, "denominator never inflated: {row:?}");
+    assert_eq!(
+        count_where(&conn, &format!("SELECT COUNT(*) FROM processing_errors WHERE job_id = {job}")),
+        0
+    );
+    let records = count_where(&conn, "SELECT COUNT(*) FROM record_index");
+    assert!(records < total, "cancelled early scan must not complete all work (records={records})");
+
+    let job2 = scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(300));
+    assert_eq!(job_row(&conn, job2).state, 1);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM source_files WHERE status = 0"), total);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), total);
+    assert_eq!(dup_groups(&conn), 0);
+}
+
+/// Pause requested at the earliest possible moment: processing freezes
+/// (proven by stable counters), resume completes everything exactly once.
+#[test]
+fn pause_at_start_then_resume_completes() {
+    let tmp = TempDir::new("earlypause");
+    let corpus = tmp.sub("corpus");
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let files = 16usize;
+    let lines = 3000usize;
+    write_corpus(&corpus, files, lines);
+
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "2", "--queue-capacity", "4"]);
+    let (conn, job) = wait_job_exists(&vault, "job row at scan start", Duration::from_secs(30));
+    control(&vault, job, "--pause");
+    std::thread::sleep(Duration::from_secs(3));
+    let r1 = job_row(&conn, job);
+    std::thread::sleep(Duration::from_millis(1500));
+    let r2 = job_row(&conn, job);
+    assert_eq!(r1.files_done, r2.files_done, "frozen while paused: {r1:?} vs {r2:?}");
+    assert_eq!(r1.records_done, r2.records_done, "no records processed while paused");
+    assert!(r1.files_done < files as i64, "pause must land before completion: {r1:?}");
+
+    control(&vault, job, "--resume");
+    let status = wait_exit(&mut h.child, Duration::from_secs(300), "resumed scan");
+    assert!(status.success(), "resumed scan should complete, got {status}");
+    let row = job_row(&conn, job);
+    assert_eq!(row.state, 1, "resumed scan completes: {row:?}");
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM source_files WHERE status = 0"), files as i64);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), (files * lines) as i64);
+    assert_eq!(dup_groups(&conn), 0, "resume must not duplicate work");
+}
+
+/// Repeated scans: unchanged files are skipped (no rewrite, no duplicates);
+/// a changed file is reprocessed cleanly -- regression for the stale
+/// `record_fields` delete that failed every reprocess.
+#[test]
+fn repeated_scans_and_reprocess_after_change() {
+    let tmp = TempDir::new("repeat");
+    let corpus = tmp.sub("corpus");
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    write_corpus(&corpus, 6, 120);
+
+    let job1 = scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(120));
+    let conn = db(&vault);
+    assert_eq!(job_row(&conn, job1).state, 1);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), 720);
+
+    let job2 = scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(120));
+    let row2 = job_row(&conn, job2);
+    assert_eq!(row2.state, 1);
+    assert_eq!(row2.files_done, 0, "unchanged rescan must skip all files: {row2:?}");
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), 720);
+    assert_eq!(dup_groups(&conn), 0);
+
+    // Change one file: reprocess must replace (not duplicate) its records.
+    let f0 = corpus.join("f0000.log");
+    let mut content = fs::read_to_string(&f0).unwrap();
+    for l in 0..30 {
+        content.push_str(&format!("2024-01-01T01:00:{l:02}Z,10.0.0.2,bob,extra{l}\n"));
+    }
+    fs::write(&f0, content).unwrap();
+
+    let job3 = scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(120));
+    let row3 = job_row(&conn, job3);
+    assert_eq!(row3.state, 1, "reprocess scan must complete: {row3:?}");
+    assert_eq!(row3.files_done, 1, "only the changed file reprocessed: {row3:?}");
+    assert_eq!(row3.records_done, 150);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), 750);
+    assert_eq!(dup_groups(&conn), 0, "reprocess must not duplicate records");
+    assert_eq!(
+        count_where(&conn, &format!("SELECT COUNT(*) FROM processing_errors WHERE job_id = {job3}")),
+        0,
+        "reprocess must not error (record_fields regression)"
+    );
+    assert!(integrity_ok(&conn));
+}
+
+/// SIGKILL mid-scan: the job must NOT be marked complete (no false
+/// success), and the next scan recovers to an exact, duplicate-free vault.
+#[test]
+fn sigkill_interruption_recovers_without_false_success() {
+    let tmp = TempDir::new("sigkill");
+    let corpus = tmp.sub("corpus");
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let files = 12usize;
+    let lines = 3000usize;
+    write_corpus(&corpus, files, lines);
+
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "2", "--queue-capacity", "4"]);
+    let (conn, job) = wait_job_exists(&vault, "scan start", Duration::from_secs(30));
+    wait_until(
+        "some files done before kill",
+        Duration::from_secs(90),
+        &conn,
+        |c| job_row(c, job).files_done >= 2,
+    );
+    h.child.kill().expect("SIGKILL scan");
+    let status = wait_exit(&mut h.child, Duration::from_secs(30), "killed scan");
+    assert!(!status.success(), "killed scan must not report success");
+
+    let row = job_row(&conn, job);
+    assert!(!row.finished, "killed job must not be finalized complete: {row:?}");
+    assert_ne!(row.state, 1, "killed job must not claim done state: {row:?}");
+
+    let job2 = scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(300));
+    assert_eq!(job_row(&conn, job2).state, 1);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM source_files WHERE status = 0"), files as i64);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), (files * lines) as i64);
+    assert_eq!(dup_groups(&conn), 0, "recovery must not duplicate partial work");
+    assert!(integrity_ok(&conn));
+}
+
+/// Exit-code contract for zero-match scans: a scan that genuinely matches no
+/// files exits 2 with a clear message (and a finalized zero-file job row),
+/// while a user-cancelled scan exits 0 (pinned by
+/// `cancel_during_early_phases`). Regression: the cancelled-before-discovery
+/// path initially shared the exit-2 branch because both had files_seen == 0.
+#[test]
+fn zero_match_scan_exits_2() {
+    let tmp = TempDir::new("zeromatch");
+    let corpus = tmp.sub("empty");
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+
+    let mut h = spawn_scan(&vault, &corpus, &logs, &[]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(60), "zero-match scan");
+    assert_eq!(status.code(), Some(2), "zero-match scan must exit 2, got {status}");
+
+    let err_text = fs::read_to_string(logs.join("scan.err")).unwrap_or_default();
+    assert!(
+        err_text.contains("no input files matched"),
+        "stderr must explain the zero-match exit: {err_text}"
+    );
+
+    let conn = db(&vault);
+    let job = latest_job(&conn);
+    assert!(job > 0, "zero-match scan still records its job row");
+    let row = job_row(&conn, job);
+    assert_eq!(row.files_seen, 0, "zero-match job files_seen: {row:?}");
+    assert_eq!(row.state, 1, "zero-match job finalizes done (not cancelled): {row:?}");
+    assert!(row.finished);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), 0);
+    assert!(integrity_ok(&conn));
+}
+
+/// Sensitive values are retained EXACTLY by default (encrypted at rest):
+/// case and special characters preserved in storage, search, and export.
+/// `--no-store-secrets` restores hash-only storage ([REDACTED] output), and
+/// legacy hash-only rows are backfilled when the file is reprocessed.
+/// Regression for the previous always-redact behavior, which discarded the
+/// recovered password's exact value.
+#[test]
+fn password_preserved_exactly() {
+    const PW: &str = "P@ss#W0rd!%xQ";
+    let tmp = TempDir::new("pwexact");
+    let corpus = tmp.sub("corpus");
+    fs::write(
+        corpus.join("a.log"),
+        format!("user=alice host=example.com password={PW}\nexample.com|bob|{PW}\n"),
+    )
+    .unwrap();
+    let logs = tmp.sub("logs");
+    let run = |vault: &Path, args: &[&str]| -> (bool, String) {
+        let out = Command::new(bin())
+            .arg("--vault")
+            .arg(vault)
+            .args(args)
+            .output()
+            .expect("run datavault");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+
+    // Default scan (no opt-in flags): retained encrypted, shown exactly.
+    let vault = tmp.path().join("vault");
+    let job = scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(120));
+    let conn = db(&vault);
+    assert_eq!(job_row(&conn, job).state, 1);
+    assert!(
+        count_where(
+            &conn,
+            "SELECT COUNT(*) FROM field_dictionary
+             WHERE category = 7 AND ciphertext IS NOT NULL AND display IS NULL"
+        ) >= 1,
+        "password must be stored encrypted (never plaintext display)"
+    );
+
+    let csv = tmp.path().join("out.csv");
+    let (ok, out) = run(&vault, &["export", "--format", "csv", "--output", csv.to_str().unwrap()]);
+    assert!(ok, "export failed: {out}");
+    let body = fs::read_to_string(&csv).unwrap();
+    assert!(body.contains(PW), "export must contain the exact password: {body}");
+    assert!(!body.contains("[REDACTED]"), "default export must not redact: {body}");
+
+    let (ok, out) = run(&vault, &["search", "--limit", "10"]);
+    assert!(ok, "search failed: {out}");
+    assert!(out.contains(PW), "metadata search must show the exact password: {out}");
+
+    // Legacy hash-only rows backfill on reprocess (--force rescan).
+    conn.execute(
+        "UPDATE field_dictionary SET nonce = NULL, ciphertext = NULL, tag = NULL WHERE category = 7",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        count_where(&conn, "SELECT COUNT(*) FROM field_dictionary WHERE category = 7 AND ciphertext IS NOT NULL"),
+        0
+    );
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["--force", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "force rescan");
+    assert!(status.success(), "force rescan failed: {status}");
+    assert!(
+        count_where(&conn, "SELECT COUNT(*) FROM field_dictionary WHERE category = 7 AND ciphertext IS NOT NULL") >= 1,
+        "reprocess must backfill encrypted retention into legacy rows"
+    );
+
+    // Opt-out: --no-store-secrets keeps hashes only and redacts output.
+    let vault2 = tmp.path().join("vault2");
+    let mut h = spawn_scan(&vault2, &corpus, &logs, &["--no-store-secrets", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "no-store scan");
+    assert!(status.success(), "no-store scan failed: {status}");
+    let conn2 = db(&vault2);
+    assert_eq!(
+        count_where(&conn2, "SELECT COUNT(*) FROM field_dictionary WHERE category = 7 AND ciphertext IS NOT NULL"),
+        0,
+        "opt-out scan must not retain sensitive values"
+    );
+    let csv2 = tmp.path().join("out2.csv");
+    let (ok, out) = run(&vault2, &["export", "--format", "csv", "--output", csv2.to_str().unwrap()]);
+    assert!(ok, "opt-out export failed: {out}");
+    let body2 = fs::read_to_string(&csv2).unwrap();
+    assert!(!body2.contains(PW), "opt-out export must not contain the password");
+    assert!(body2.contains("[REDACTED]"), "opt-out export must redact: {body2}");
+
+    // Content search over retained paths also shows the line verbatim.
+    let vault3 = tmp.path().join("vault3");
+    let mut h = spawn_scan(
+        &vault3,
+        &corpus,
+        &logs,
+        &["--mode", "reference", "--keep-source-paths", "-j", "1"],
+    );
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "reference scan");
+    assert!(status.success(), "reference scan failed: {status}");
+    let (ok, out) = run(&vault3, &["search", "--pattern", "alice", "--limit", "3"]);
+    assert!(ok, "content search failed: {out}");
+    assert!(out.contains(PW), "content search must show the exact line: {out}");
+}

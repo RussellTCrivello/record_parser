@@ -407,19 +407,76 @@ fn parse_json_string(b: &[u8], mut i: usize) -> Option<(String, usize)> {
     i += 1;
     let mut out = String::new();
     while i < b.len() {
-        if b[i] == b'"' {
-            return Some((out, i + 1));
+        match b[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' if i + 1 < b.len() => {
+                let esc = b[i + 1];
+                let (ch, consumed): (char, usize) = match esc {
+                    b'n' => ('\n', 2),
+                    b't' => ('\t', 2),
+                    b'r' => ('\r', 2),
+                    b'b' => ('\u{8}', 2),
+                    b'f' => ('\u{c}', 2),
+                    b'u' => {
+                        // \uXXXX, with surrogate-pair combining. Malformed or
+                        // out-of-range escapes decode to U+FFFD rather than
+                        // failing the whole record -- this is a best-effort
+                        // tokenizer for hostile text, not a strict parser.
+                        let hex4 = |at: usize| -> Option<u32> {
+                            if at + 4 > b.len() { return None; }
+                            u32::from_str_radix(std::str::from_utf8(&b[at..at + 4]).ok()?, 16).ok()
+                        };
+                        match hex4(i + 2) {
+                            Some(hi) if (0xD800..0xDC00).contains(&hi) => {
+                                if b.get(i + 6) == Some(&b'\\') && b.get(i + 7) == Some(&b'u') {
+                                    if let Some(lo) = hex4(i + 8) {
+                                        if (0xDC00..0xE000).contains(&lo) {
+                                            let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                            (char::from_u32(cp).unwrap_or('\u{fffd}'), 12)
+                                        } else { ('\u{fffd}', 6) }
+                                    } else { ('\u{fffd}', 6) }
+                                } else { ('\u{fffd}', 6) }
+                            }
+                            Some(cp) => (char::from_u32(cp).unwrap_or('\u{fffd}'), 6),
+                            None => ('\u{fffd}', 2),
+                        }
+                    }
+                    c => (c as char, 2),
+                };
+                out.push(ch);
+                i += consumed;
+            }
+            _ => {
+                // Decode a full UTF-8 char, not a single byte: pushing bytes
+                // as chars mangles every multi-byte sequence. The input was
+                // already validated as UTF-8 upstream, so a failure here just
+                // skips one byte defensively.
+                match std::str::from_utf8(&b[i..]) {
+                    Ok(s) => {
+                        let ch = s.chars().next()?;
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    Err(e) => {
+                        // valid_up_to() guarantees &b[i..i+valid] is valid
+                        // UTF-8, so the safe from_utf8 on that prefix succeeds.
+                        let valid = e.valid_up_to();
+                        if valid > 0 {
+                            if let Ok(s) = std::str::from_utf8(&b[i..i + valid]) {
+                                if let Some(ch) = s.chars().next() {
+                                    out.push(ch);
+                                    i += ch.len_utf8();
+                                    continue;
+                                }
+                            }
+                            i += valid;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
         }
-        if b[i] == b'\\' && i + 1 < b.len() {
-            i += 1;
-            out.push(match b[i] {
-                b'n' => '\n', b't' => '\t', b'r' => '\r', c => c as char,
-            });
-            i += 1;
-            continue;
-        }
-        out.push(b[i] as char);
-        i += 1;
     }
     None
 }
@@ -1173,6 +1230,26 @@ mod tests {
         assert_eq!(a.fields[1].category, Cat::Email);
         assert_eq!(a.fields[2].category, Cat::Password);
         assert_eq!(a.classification, "URL_EMAIL_PASSWORD");
+    }
+
+    #[test]
+    fn json_string_decoding_utf8_and_unicode_escapes() {
+        // Multi-byte UTF-8 must survive intact (was byte-wise `as char`).
+        // Non-sensitive fields expose the decoded value via `display`.
+        let r = registry();
+        let a = r.analyze("{\"user\":\"m\u{fc}ller@example.com\",\"note\":\"caf\u{e9}\"}", &[1u8; 32], false);
+        assert_eq!(a.fields[0].display.as_deref(), Some("m\u{fc}ller@example.com"));
+        assert_eq!(a.fields[1].display.as_deref(), Some("caf\u{e9}"));
+        // \uXXXX escapes, including a surrogate pair (emoji) and \b/\f.
+        let b = r.analyze(
+            "{\"user\":\"\\u0061\\u0040example.com\",\"note\":\"smile \\uD83D\\uDE00 \\b\\f\"}",
+            &[1u8; 32], false,
+        );
+        assert_eq!(b.fields[0].display.as_deref(), Some("a@example.com"));
+        assert_eq!(b.fields[1].display.as_deref(), Some("smile \u{1F600} \u{8}\u{c}"));
+        // Malformed escape degrades to U+FFFD rather than failing the record.
+        let c = r.analyze("{\"user\":\"bad\\uzzzz\"}", &[1u8; 32], false);
+        assert_eq!(c.fields[0].display.as_deref(), Some("bad\u{fffd}zzzz"));
     }
 
     #[test]

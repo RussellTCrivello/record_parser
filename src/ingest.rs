@@ -44,7 +44,9 @@ impl Default for ScanConfig {
             batch_size: 500,
             buffer_kb: 64,
             compression_level: 6,
-            store_secrets: false,
+            // Sensitive values are retained exactly (encrypted at rest) by
+            // default; --no-store-secrets opts back into hash-only storage.
+            store_secrets: true,
             force: false,
             custom_recognizers: false,
             progress: true,
@@ -71,6 +73,11 @@ pub struct ScanSummary {
     pub formats: HashMap<&'static str, usize>,
     pub warnings: HashMap<String, usize>,
     pub retries: usize,
+    /// True when the job was finalized as cancelled (state 5). Lets the CLI
+    /// distinguish "cancelled before any file was seen" (files_seen == 0,
+    /// exit 0 -- the user asked for cancellation) from a genuine zero-match
+    /// scan (exit 2).
+    pub cancelled: bool,
     pub elapsed_ms: u128,
 }
 
@@ -120,10 +127,19 @@ fn upsert_field(tx: &rusqlite::Transaction, f: &crate::recognize::Field) -> Resu
             Some((n, c, t)) => (Some(n.clone()), Some(c.clone()), Some(t.to_vec())),
             None => (None, None, None),
         };
+    // Upsert (not INSERT OR IGNORE): a row interned by an older scan with
+    // hash-only storage (no display/encryption) is backfilled here when the
+    // value is reprocessed with retention enabled, without disturbing rows
+    // that already carry a value.
     tx.execute(
-        "INSERT OR IGNORE INTO field_dictionary
+        "INSERT INTO field_dictionary
          (category, value_hash, display, nonce, ciphertext, tag)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(category, value_hash) DO UPDATE SET
+           display = COALESCE(field_dictionary.display, excluded.display),
+           nonce = COALESCE(field_dictionary.nonce, excluded.nonce),
+           ciphertext = COALESCE(field_dictionary.ciphertext, excluded.ciphertext),
+           tag = COALESCE(field_dictionary.tag, excluded.tag)",
         params![f.category.code(), f.value_hash.to_vec(), f.display, nonce, ct, tag],
     )?;
     let dict_id: i64 = tx.query_row(
@@ -235,18 +251,34 @@ struct Progress {
     last_print: Instant,
     enabled: bool,
     finished: bool,
-    conn: Option<Arc<Mutex<Connection>>>,
-    job_id: i64,
+}
+
+/// A rendered progress line plus the counters to checkpoint into
+/// processing_jobs. Produced while holding the progress lock; emitted
+/// (stderr + database) only after the lock is dropped. Lock-order rule:
+/// the progress mutex is never held while acquiring the database mutex —
+/// the previous design did exactly that (print -> write_job_metrics)
+/// while the worker error path acquired them in the opposite order,
+/// deadlocking cancelled scans.
+struct ProgressSnapshot {
+    line: String,
+    files_done: u64,
+    records: u64,
+}
+
+fn emit_progress(snap: Option<ProgressSnapshot>, conn: &Arc<Mutex<Connection>>, job_id: i64) {
+    if let Some(s) = snap {
+        eprint!("{}", s.line);
+        let _ = std::io::stderr().flush();
+        let _ = lock(conn).execute(
+            "UPDATE processing_jobs SET files_done = ?2, records_done = ?3 WHERE id = ?1",
+            params![job_id, s.files_done as i64, s.records as i64],
+        );
+    }
 }
 
 impl Progress {
-    fn new(
-        total_files: usize,
-        total_bytes: u64,
-        enabled: bool,
-        conn: Option<Arc<Mutex<Connection>>>,
-        job_id: i64,
-    ) -> Self {
+    fn new(total_files: usize, total_bytes: u64, enabled: bool) -> Self {
         Progress {
             total_files,
             total_bytes,
@@ -258,43 +290,52 @@ impl Progress {
             last_print: Instant::now() - Duration::from_millis(600),
             enabled,
             finished: false,
-            conn,
-            job_id,
         }
     }
 
-    fn start_file(&mut self, path: &Path) {
+    fn start_file(&mut self, path: &Path) -> Option<ProgressSnapshot> {
         self.current = path.to_string_lossy().into_owned();
-        self.maybe_print(false);
+        self.maybe_snapshot()
     }
 
-    fn add_records(&mut self, records: usize, bytes: u64) {
+    fn add_records(&mut self, records: usize, bytes: u64) -> Option<ProgressSnapshot> {
         self.records += records;
         self.bytes_done = self.bytes_done.saturating_add(bytes);
-        self.maybe_print(false);
+        self.maybe_snapshot()
     }
 
-    fn finish_file(&mut self, path: &Path) {
+    fn finish_file(&mut self, path: &Path) -> Option<ProgressSnapshot> {
         self.files_done += 1;
         self.current = path.to_string_lossy().into_owned();
-        self.maybe_print(false);
+        self.maybe_snapshot()
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Option<ProgressSnapshot> {
         if self.enabled && !self.finished && self.total_files > 0 {
-            self.print();
             self.finished = true;
-            eprintln!();
+            return self.snapshot();
+        }
+        None
+    }
+
+    fn maybe_snapshot(&mut self) -> Option<ProgressSnapshot> {
+        if self.enabled && self.last_print.elapsed() >= Duration::from_millis(500) {
+            self.snapshot()
+        } else {
+            None
         }
     }
 
-    fn maybe_print(&mut self, force: bool) {
-        if self.enabled && (force || self.last_print.elapsed() >= Duration::from_millis(500)) {
-            self.print();
-        }
+    fn snapshot(&mut self) -> Option<ProgressSnapshot> {
+        self.last_print = Instant::now();
+        Some(ProgressSnapshot {
+            line: self.render(),
+            files_done: self.files_done as u64,
+            records: self.records as u64,
+        })
     }
 
-    fn print(&mut self) {
+    fn render(&self) -> String {
         let percent = if self.total_bytes > 0 {
             (self.bytes_done as f64 / self.total_bytes as f64 * 100.0).min(100.0)
         } else if self.total_files > 0 {
@@ -313,7 +354,7 @@ impl Progress {
         } else {
             self.current.clone()
         };
-        eprint!(
+        format!(
             "\rscan progress: {}/{} files ({:.1}%) | {} records | {} / {} | {} | {}",
             self.files_done,
             self.total_files,
@@ -323,21 +364,7 @@ impl Progress {
             progress_bytes(self.total_bytes),
             format!("{}/s", progress_bytes(rate as u64)),
             current
-        );
-        let _ = std::io::stderr().flush();
-        self.write_job_metrics();
-        self.last_print = Instant::now();
-    }
-
-    fn write_job_metrics(&self) {
-        let conn = match &self.conn {
-            Some(c) => c,
-            None => return,
-        };
-        let _ = conn.lock().unwrap_or_else(|e| e.into_inner()).execute(
-            "UPDATE processing_jobs SET files_done = ?2, records_done = ?3 WHERE id = ?1",
-            params![self.job_id, self.files_done as i64, self.records as i64],
-        );
+        )
     }
 }
 
@@ -364,7 +391,8 @@ fn process_file(
     control: &crate::pipeline::ControlState,
 ) -> Result<FileStat> {
     let path_str = path.to_string_lossy().into_owned();
-    progress_lock(progress).start_file(path);
+    let snap = progress_lock(progress).start_file(path);
+    emit_progress(snap, conn, job_id);
     control.wait_if_paused()?;
     if !cfg.include_binary {
         let mut probe_file = File::open(path)?;
@@ -373,7 +401,8 @@ fn process_file(
         if probe[..n].contains(&0) {
             let mut warnings = HashMap::new();
             warnings.insert("binary file skipped (use --include-binary to process)".to_string(), 1);
-            progress_lock(progress).finish_file(path);
+            let snap = progress_lock(progress).finish_file(path);
+            emit_progress(snap, conn, job_id);
             return Ok(FileStat {
                 records: 0,
                 new_content: false,
@@ -397,11 +426,12 @@ fn process_file(
         )
         .ok();
     if let Some((sid, _)) = existing {
-        guard.execute(
-            "DELETE FROM record_fields WHERE record_id IN
-             (SELECT id FROM record_index WHERE source_id = ?1)",
-            params![sid],
-        )?;
+        // NOTE: fields live packed in record_index.field_data since schema
+        // v3 (migrate_v3 drops the old record_fields table). Deleting the
+        // record rows below removes their packed fields too; there is no
+        // record_fields table to clean up. (Previously this DELETE ran
+        // against the dropped table and every reprocess of a known file
+        // failed with "no such table: record_fields".)
         guard.execute("DELETE FROM record_index WHERE source_id = ?1", params![sid])?;
         guard.execute(
             "UPDATE source_files SET fingerprint = ?2, size_bytes = ?3, mode = ?4,
@@ -472,7 +502,8 @@ fn process_file(
             insert_batch(conn, source_id, cid, &batch)?;
             batch.clear();
             let next_offset = offset + raw_len;
-            progress_lock(progress).add_records(count, (next_offset - progress_offset) as u64);
+            let snap = progress_lock(progress).add_records(count, (next_offset - progress_offset) as u64);
+            emit_progress(snap, conn, job_id);
             progress_offset = next_offset;
         }
         offset += raw_len;
@@ -482,13 +513,16 @@ fn process_file(
         total += count;
         insert_batch(conn, source_id, cid, &batch)?;
         batch.clear();
-        progress_lock(progress).add_records(count, (offset - progress_offset) as u64);
+        let snap = progress_lock(progress).add_records(count, (offset - progress_offset) as u64);
+        emit_progress(snap, conn, job_id);
         progress_offset = offset;
     }
     if progress_offset < offset {
-        progress_lock(progress).add_records(0, (offset - progress_offset) as u64);
+        let snap = progress_lock(progress).add_records(0, (offset - progress_offset) as u64);
+        emit_progress(snap, conn, job_id);
     }
-    progress_lock(progress).finish_file(path);
+    let snap = progress_lock(progress).finish_file(path);
+    emit_progress(snap, conn, job_id);
 
     {
         let guard = lock(conn);
@@ -546,14 +580,67 @@ fn effective_queue_capacity(cfg: &ScanConfig) -> usize {
     base.min(by_memory)
 }
 
+/// Stage tracing for pipeline diagnosis. Enabled with DATAVAULT_TRACE=1;
+/// prints one line per stage boundary with exact counts so a scan that
+/// stops progressing can be located to a single stage.
+pub fn trace_enabled() -> bool {
+    std::env::var_os("DATAVAULT_TRACE").is_some()
+}
+
+pub fn trace_stage(msg: &str) {
+    if trace_enabled() {
+        eprintln!("[trace] {}", msg);
+    }
+}
+
+/// Finalize a scan cancelled before the processing pipeline started
+/// (before/during discovery, or during change-detection hashing): mark the
+/// job cancelled (state 5), checkpoint the truthful `files_seen`
+/// denominator (files discovered/considered so far -- never inflated to a
+/// total that was never established), and return an empty summary.
+/// Cancellation is not recorded as a per-file processing error.
+fn cancelled_before_processing(
+    shared: &Arc<Mutex<Connection>>,
+    job_id: i64,
+    files_seen: usize,
+    skipped: usize,
+    started: std::time::Instant,
+) -> Result<ScanSummary> {
+    {
+        let guard = lock(shared);
+        guard.execute(
+            "UPDATE processing_jobs SET state = 5, finished_at = ?2, files_seen = ?3,
+             files_done = 0, records_done = 0 WHERE id = ?1",
+            params![job_id, now(), files_seen as i64],
+        )?;
+    }
+    trace_stage(&format!(
+        "finalize_cancelled_early job_id={} files_seen={} skipped_unchanged={}",
+        job_id, files_seen, skipped
+    ));
+    Ok(ScanSummary {
+        files_seen,
+        files_done: 0,
+        files_skipped: skipped,
+        records: 0,
+        errors: Vec::new(),
+        new_content_objects: 0,
+        formats: Default::default(),
+        warnings: Default::default(),
+        retries: 0,
+        cancelled: true,
+        elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
 pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummary> {
     let started = std::time::Instant::now();
-    let (files, walk_errors) = walk::discover(&cfg.walk)?;
 
     let scan_conn = Connection::open(vault.db_path())?;
     db::pragmas(&scan_conn)?;
     db::set_meta(&scan_conn, "no_source_paths", if cfg.no_source_paths { "1" } else { "0" })?;
     db::set_meta(&scan_conn, "max_display_bytes", &cfg.max_display_bytes.to_string())?;
+    db::set_meta(&scan_conn, "store_secrets", if cfg.store_secrets { "1" } else { "0" })?;
     let shared = Arc::new(Mutex::new(scan_conn));
     let mut registry = Registry::new()?;
     if cfg.custom_recognizers {
@@ -574,41 +661,104 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
         guard.last_insert_rowid()
     };
 
+    // Control plane first: the job row (and therefore a target for
+    // `control --pause/--resume/--cancel` from another process) exists
+    // before discovery, and every stage below polls it. Previously the row
+    // was created after discovery, so early-stage control was impossible
+    // and a cancel issued then had no job to attach to.
+    let control = crate::pipeline::ControlState::new(Some(shared.clone()), job_id);
+
+    if control.wait_if_paused().is_err() {
+        trace_stage(&format!("cancelled_before_discovery job_id={}", job_id));
+        return cancelled_before_processing(&shared, job_id, 0, 0, started);
+    }
+
+    let (files, walk_errors) = walk::discover(&cfg.walk, Some(&control))?;
+    trace_stage(&format!(
+        "discover roots={:?} files={} walk_errors={}",
+        cfg.walk.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        files.len(),
+        walk_errors.len()
+    ));
+    if control.is_cancelled() {
+        // Discovery stopped early: files_seen is the partial count found
+        // so far, which is the truthful denominator for this aborted scan.
+        trace_stage(&format!(
+            "cancelled_during_discovery job_id={} partial_files={}",
+            job_id,
+            files.len()
+        ));
+        return cancelled_before_processing(&shared, job_id, files.len(), 0, started);
+    }
+
     // Incremental: skip files whose content fingerprint is unchanged.
+    // The database lock is taken only briefly per file: holding it across
+    // the whole hashing loop would block control refreshes (which need the
+    // same connection mutex) and stall pause/cancel observation.
     let mut changed: Vec<(PathBuf, [u8; 32])> = Vec::new();
     let mut skipped = 0usize;
-    {
-        let guard = lock(&shared);
-        for path in &files {
-            let actual_path = path.to_string_lossy().into_owned();
-            let ps = stored_source_key(&actual_path, &vault.key, cfg.no_source_paths);
-            let fp = match archive::hash_file(path) {
-                Ok(f) => f,
-                Err(e) => {
-                    guard.execute(
-                        "INSERT INTO processing_errors(job_id, path, line_no, error_kind, created_at)
-                         VALUES (?1, ?2, NULL, ?3, ?4)",
-                        params![job_id, ps, format!("hash: {}", e), now()],
-                    )?;
-                    continue;
-                }
-            };
-            let existing: Option<(Vec<u8>, i64, i64)> = guard
+    let mut cancelled_early = false;
+    for path in &files {
+        if control.wait_if_paused().is_err() {
+            cancelled_early = true;
+            break;
+        }
+        let actual_path = path.to_string_lossy().into_owned();
+        let ps = stored_source_key(&actual_path, &vault.key, cfg.no_source_paths);
+        let fp = match archive::hash_file(path) {
+            Ok(f) => f,
+            Err(e) => {
+                let guard = lock(&shared);
+                guard.execute(
+                    "INSERT INTO processing_errors(job_id, path, line_no, error_kind, created_at)
+                     VALUES (?1, ?2, NULL, ?3, ?4)",
+                    params![job_id, ps, format!("hash: {}", e), now()],
+                )?;
+                continue;
+            }
+        };
+        let existing: Option<(Vec<u8>, i64, i64)> = {
+            let guard = lock(&shared);
+            guard
                 .query_row(
                     "SELECT fingerprint, status, mode FROM source_files WHERE path = ?1",
                     params![ps],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
-                .ok();
-            let unchanged = existing.as_ref().map(|(old, status, mode)| {
-                old.as_slice() == fp.as_slice() && *status == 0 && *mode == cfg.mode.code()
-            }).unwrap_or(false);
-            if unchanged && !cfg.force {
-                skipped += 1;
-            } else {
-                changed.push((path.clone(), fp));
-            }
+                .ok()
+        };
+        let unchanged = existing.as_ref().map(|(old, status, mode)| {
+            old.as_slice() == fp.as_slice() && *status == 0 && *mode == cfg.mode.code()
+        }).unwrap_or(false);
+        if unchanged && !cfg.force {
+            skipped += 1;
+        } else {
+            changed.push((path.clone(), fp));
         }
+    }
+
+    trace_stage(&format!(
+        "change_detect job_id={} changed={} skipped_unchanged={}",
+        job_id,
+        changed.len(),
+        skipped
+    ));
+    // Checkpoint the denominator immediately: a killed/cancelled scan must
+    // report how many files it saw, not files_seen=0 (previously only the
+    // final UPDATE wrote it, so interrupted jobs always showed 0 seen).
+    {
+        let guard = lock(&shared);
+        guard.execute(
+            "UPDATE processing_jobs SET files_seen = ?2, files_done = 0, records_done = 0 WHERE id = ?1",
+            params![job_id, files.len() as i64],
+        )?;
+    }
+
+    if cancelled_early {
+        // Cancel requested during hashing: process nothing, finalize as
+        // cancelled with exact accounting (the files_seen checkpoint above
+        // is rewritten with the same truthful value by the helper).
+        return cancelled_before_processing(&shared, job_id, files.len(), skipped, started);
     }
 
     let total_bytes = changed.iter().map(|(path, _)| file_size(path)).sum();
@@ -616,10 +766,7 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
         changed.len(),
         total_bytes,
         cfg.progress,
-        Some(shared.clone()),
-        job_id,
     )));
-    let control = crate::pipeline::ControlState::new(Some(shared.clone()), job_id);
     let errors = Arc::new(Mutex::new(walk_errors));
     let totals = Arc::new(Mutex::new(Aggregate::default()));
     let key = vault.key.clone();
@@ -665,34 +812,84 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
                         }
                     }
                     Err(e) => {
-                        let mut errs = errors.lock().unwrap_or_else(|e| e.into_inner());
-                        errs.push(format!("{}: {}", path.display(), e));
-                        let guard = lock(&shared);
-                        let path_string = stored_source_key(path.to_string_lossy().as_ref(), &key, cfg.no_source_paths);
-                        let _ = guard.execute(
-                            "INSERT INTO processing_errors(job_id, path, line_no, error_kind, created_at)
-                             VALUES (?1, ?2, NULL, ?3, ?4)",
-                            params![job_id, path_string, format!("{}", e), now()],
-                        );
-                        let _ = guard.execute(
-                            "UPDATE source_files SET status = 2 WHERE path = ?1",
-                            params![path_string],
-                        );
-                        failed.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), fp));
-                        progress_lock(&progress).finish_file(&path);
+                        if control.is_cancelled() {
+                            // The job was cancelled mid-file (wait_if_paused
+                            // inside process_file). This is not a file error:
+                            // record nothing, retry nothing. Any partial
+                            // source_files row keeps status=2 and is
+                            // reprocessed by the next scan.
+                            trace_stage(&format!(
+                                "worker_aborted_cancelled path={} error={}",
+                                path.display(),
+                                e
+                            ));
+                        } else {
+                            // Lock-order rule: take each lock, do its work,
+                            // and drop it before acquiring the next. The old
+                            // code held errors -> database -> failed ->
+                            // progress simultaneously, which deadlocked
+                            // against progress printing (progress -> database).
+                            {
+                                let mut errs = errors.lock().unwrap_or_else(|e| e.into_inner());
+                                errs.push(format!("{}: {}", path.display(), e));
+                            }
+                            let path_string = stored_source_key(path.to_string_lossy().as_ref(), &key, cfg.no_source_paths);
+                            {
+                                let guard = lock(&shared);
+                                let _ = guard.execute(
+                                    "INSERT INTO processing_errors(job_id, path, line_no, error_kind, created_at)
+                                     VALUES (?1, ?2, NULL, ?3, ?4)",
+                                    params![job_id, path_string, format!("{}", e), now()],
+                                );
+                                let _ = guard.execute(
+                                    "UPDATE source_files SET status = 2 WHERE path = ?1",
+                                    params![path_string],
+                                );
+                            }
+                            failed.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), fp));
+                            let snap = progress_lock(&progress).finish_file(&path);
+                            emit_progress(snap, &shared, job_id);
+                        }
                     }
                 }
             }
         };
-        crate::pipeline::run(pending.clone(), pipe_cfg.clone(), control.clone(), process)?;
+        trace_stage(&format!(
+            "pipeline_start attempt={} pending={} workers={} queue_capacity={}",
+            retries, pending.len(), pipe_cfg.workers, pipe_cfg.queue_capacity
+        ));
+        let stats = crate::pipeline::run(pending.clone(), pipe_cfg.clone(), control.clone(), process)?;
+        trace_stage(&format!(
+            "pipeline_stats attempt={} submitted_total={} submitted={} received={} discarded={} handed_to_worker={} left_in_queue={} never_submitted={}",
+            retries,
+            stats.submitted_total,
+            stats.submitted,
+            stats.received,
+            stats.discarded,
+            stats.handed_to_worker(),
+            stats.left_in_queue(),
+            stats.never_submitted()
+        ));
         let remaining = failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        trace_stage(&format!(
+            "pipeline_end attempt={} failed={} cancelled={}",
+            retries,
+            remaining.len(),
+            control.is_cancelled()
+        ));
         if remaining.is_empty() || retries >= cfg.retry_limit || control.is_cancelled() {
             break;
         }
         retries += 1;
         pending = remaining;
     }
-    progress_lock(&progress).finish();
+    {
+        let snap = progress_lock(&progress).finish();
+        emit_progress(snap, &shared, job_id);
+        if cfg.progress {
+            eprintln!();
+        }
+    }
 
     let aggregate = totals.lock().unwrap_or_else(|e| e.into_inner());
     let files_done = aggregate.files;
@@ -701,7 +898,7 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
     let formats = aggregate.formats.clone();
     let warnings = aggregate.warnings.clone();
     drop(aggregate);
-    {
+    let cancelled = {
         let guard = lock(&shared);
         let final_state = if control.is_cancelled() {
             5
@@ -715,8 +912,13 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
              files_done = ?5, records_done = ?6 WHERE id = ?1",
             params![job_id, final_state, now(), files.len() as i64, files_done as i64, records as i64],
         )?;
+        trace_stage(&format!(
+            "finalize job_id={} state={} files_seen={} files_done={} records={} new_content={} retries={}",
+            job_id, final_state, files.len(), files_done, records, new_content, retries
+        ));
         db::checkpoint(&guard)?;
-    }
+        final_state == 5
+    };
 
     let errs = errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
@@ -730,6 +932,7 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
         formats,
         warnings,
         retries,
+        cancelled,
         elapsed_ms: started.elapsed().as_millis(),
     })
 }

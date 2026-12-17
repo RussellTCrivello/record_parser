@@ -95,8 +95,10 @@ struct ScanArgs {
     buffer_kb: usize,
     #[clap(long, default_value_t = 6, help = "DEFLATE level 1..9")]
     compression_level: u32,
-    #[clap(long, help = "Encrypt sensitive extracted values (opt-in)")]
+    #[clap(long, help = "Retain sensitive values exactly, encrypted at rest (default)")]
     store_secrets: bool,
+    #[clap(long, help = "Do not retain sensitive values; store only keyed hashes (shown as [REDACTED])")]
+    no_store_secrets: bool,
     #[clap(long, help = "Re-index unchanged files")]
     force: bool,
     #[clap(long, help = "Register the demo extension recognizer")]
@@ -181,7 +183,7 @@ struct ExportArgs {
     max_rows_per_sheet: usize,
     #[clap(long, default_value_t = 100_000)]
     limit: usize,
-    #[clap(long, help = "Redact all field values (sensitive ones are always redacted)")]
+    #[clap(long, help = "Redact sensitive values in this export (default: exact stored values)")]
     redact: bool,
     #[clap(long, help = "Right-to-left worksheet view (Arabic / Hebrew)")]
     rtl: bool,
@@ -267,8 +269,10 @@ struct IndexArgs {}
 struct ClassifyArgs {
     #[clap(long, default_value_t = 10_000)]
     limit: usize,
-    #[clap(long)]
+    #[clap(long, help = "Retain sensitive values exactly, encrypted at rest (default)")]
     store_secrets: bool,
+    #[clap(long, help = "Do not retain sensitive values; keep keyed hashes only")]
+    no_store_secrets: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -339,7 +343,7 @@ fn build_scan_config(a: &ScanArgs, mode: Mode, roots: Vec<PathBuf>) -> ingest::S
     cfg.batch_size = a.batch_size;
     cfg.buffer_kb = a.buffer_kb;
     cfg.compression_level = a.compression_level.clamp(1, 9);
-    cfg.store_secrets = a.store_secrets;
+    cfg.store_secrets = a.store_secrets || !a.no_store_secrets;
     cfg.force = a.force;
     cfg.custom_recognizers = a.custom_recognizers;
     cfg.progress = !a.quiet;
@@ -492,7 +496,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             }
             let cfg = build_scan_config(&a, mode, roots);
             let summary = ingest::run_scan(&vault, &cfg).map_err(|e| { eprintln!("error: scan failed: {}", e); 1 })?;
-            if summary.files_seen == 0 {
+            if summary.files_seen == 0 && !summary.cancelled {
                 eprintln!("error: no input files matched; check the path, extensions, and include/exclude filters");
                 return Err(2);
             }
@@ -533,7 +537,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             apply_path_policy(&mut cfg);
             cfg.walk.roots = roots;
             let summary = ingest::run_scan(&vault, &cfg).map_err(|e| { eprintln!("error: import failed: {}", e); 1 })?;
-            if summary.files_seen == 0 {
+            if summary.files_seen == 0 && !summary.cancelled {
                 eprintln!("error: no input files matched; check the supplied file paths");
                 return Err(2);
             }
@@ -610,7 +614,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             } else {
                 let f = build_filters(&a.category, &a.path, &a.classification, &a.status,
                     a.duplicate, a.limit, a.offset, &a.sort)?;
-                let rows = search::query_records(&vault.conn, &f).map_err(|e| { eprintln!("error: query failed: {}", e); 1 })?;
+                let rows = search::query_records(&vault.conn, &vault.key, &f).map_err(|e| { eprintln!("error: query failed: {}", e); 1 })?;
                 search::print_rows(&rows, a.json);
                 println!("-- {} record(s)", rows.len());
             }
@@ -725,7 +729,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             Ok(())
         }
         Command::Classify(a) => {
-            let n = ingest::reclassify(&vault, a.limit, a.store_secrets)
+            let n = ingest::reclassify(&vault, a.limit, a.store_secrets || !a.no_store_secrets)
                 .map_err(|e| { eprintln!("error: {}", e); 1 })?;
             println!("reclassified {} record(s)", n);
             Ok(())

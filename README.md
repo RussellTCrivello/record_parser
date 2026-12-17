@@ -43,7 +43,7 @@ cargo build --release
 .\target\release\datavault.exe --help
 ```
 
-The supplied Windows logs confirm successful release compilation and CLI help. Full runtime smoke testing on Windows remains pending. Before production use there, replace the documented non-`/dev/urandom` random fallback with an OS CSPRNG.
+Supplied Windows logs (not retained in this repository) reported a successful release compilation and CLI help output; that result has not been re-validated here. An offline Windows build from vendored dependencies is currently unverified: the vendor set used for offline Linux builds contains resolution-only stubs for `windows-sys`, `windows-link`, and `hermit-abi`, which must be replaced with the real crates, together with a Windows std toolchain, before a genuine offline Windows build can be produced. Full runtime smoke testing on Windows remains pending. Before production use there, replace the documented non-`/dev/urandom` random fallback with an OS CSPRNG.
 
 ## PowerShell quick start
 
@@ -64,7 +64,7 @@ $SourceDir = Read-Host "Folder containing your .txt files"
 & $DV --vault $VAULT verify --integrity
 ```
 
-`--vault` is the destination repository, not the input folder. The database is `$VAULT\vault.db`. Missing paths and zero-file scans return exit code 2 rather than creating empty exports. To use `datavault` without a path in the current PowerShell session:
+`--vault` is the destination repository, not the input folder. The database is `$VAULT\vault.db`. Missing paths and zero-file scans return exit code 2 rather than creating empty exports. A scan cancelled by the user — even before any file is seen — is the exception: it exits 0 and records the job as cancelled. To use `datavault` without a path in the current PowerShell session:
 
 ```powershell
 $env:PATH = "$PWD\target\release;$env:PATH"
@@ -81,7 +81,7 @@ numerical_id, account_id, timestamp, token, api_key, access_token,
 password_hash, password, metadata, unknown
 ```
 
-Only categories present in the result are included. Repeated categories receive `_2`, `_3`, and so on. Sensitive columns remain `[REDACTED]`. Use `--columns` to select a subset; `--columns fields` explicitly requests the combined field list.
+Only categories present in the result are included. Repeated categories receive `_2`, `_3`, and so on. Sensitive values are exported exactly as stored unless `--redact` is given. Use `--columns` to select a subset; `--columns fields` explicitly requests the combined field list.
 
 ## Worker pipeline and job control
 
@@ -93,7 +93,7 @@ Ingestion uses a bounded producer/worker pipeline rather than an unbounded fan-o
 
 `scan`, `import`, and `resume` write a throttled progress line to stderr showing files completed, byte percentage, records, bytes, throughput, and current file. Updates occur per insert batch, so progress advances within large files. `--quiet` disables progress and summaries.
 
-Recognition patterns are compiled once per scan, with an ASCII fast path and Unicode patterns for non-ASCII records. Content search uses a Rayon pool across files (`--threads`) and reuses recognition results for redaction instead of tokenizing displayed lines twice.
+Recognition patterns are compiled once per scan, with an ASCII fast path and Unicode patterns for non-ASCII records. Content search uses a Rayon pool across files (`--threads`) and reuses recognition results on displayed lines instead of tokenizing them twice.
 
 ## Storage model
 
@@ -102,7 +102,7 @@ Recognition patterns are compiled once per scan, with an ASCII fast path and Uni
 - `archive_blocks`: independently compressed 64 KiB blocks with offsets and checksums; payloads live outside SQLite.
 - `record_index`: source ID, line, byte offset, length, exact/normalized fingerprints, classification-dictionary ID, category bitmask, packed field references, confidence, and field count. There is no raw-record column.
 - `classification_dictionary`: distinct classification/tags combinations stored once.
-- `field_dictionary`: non-sensitive values dictionary-encoded once; sensitive values use keyed fingerprints and optional authenticated encryption.
+- `field_dictionary`: non-sensitive values dictionary-encoded once; sensitive values retained exactly, encrypted at rest (`--no-store-secrets` keeps only keyed fingerprints).
 - `processing_jobs`, `processing_errors`, and `storage_statistics`: recovery and accounting.
 
 ### Modes
@@ -137,7 +137,7 @@ File content uses SHA-256. A fingerprint match is only a candidate: existing con
 
 ## Security
 
-Passwords, tokens, API keys, access tokens, and password hashes are sensitive. Ordinary search and exports show `[REDACTED]`; content search redacts matches and context lines before printing. Sensitive values are not stored in plaintext. `--store-secrets` is an explicit opt-in using a SHA-256 counter-mode keystream with HMAC-SHA256 encrypt-then-MAC. This is a self-contained authenticated construction, not a vetted AEAD library; production deployments should replace it with `aes-gcm` or `ring` and a platform key manager.
+Passwords, tokens, API keys, access tokens, and password hashes are sensitive. By default their exact values — case and special characters preserved — are retained, encrypted at rest (SHA-256 counter-mode keystream with HMAC-SHA256 encrypt-then-MAC), and shown exactly in search results and exports. `--no-store-secrets` opts out: only keyed fingerprints are retained and outputs show `[REDACTED]`; `export --redact` redacts sensitive values in that export only. Vaults scanned under the old hash-only default keep fingerprint-only rows until the file is reprocessed (`scan --force`) or reclassified, which backfills the encrypted value. This is a self-contained authenticated construction, not a vetted AEAD library; production deployments should replace it with `aes-gcm` or `ring` and a platform key manager.
 
 The vault key is generated locally and set to mode `0600` on Unix. Audit/provenance data excludes secret values. Originals are never deleted automatically.
 
@@ -185,7 +185,7 @@ The supplied GitHub repository contains only a 15-byte README and `record_parser
 
 - SQLite is implemented; PostgreSQL is not.
 - Archive blocks use measured DEFLATE compression, not Zstandard.
-- Windows release compilation and CLI help are verified; full Windows runtime testing is pending.
+- Windows release compilation and CLI help were reported in supplied logs (not retained in this repository) and have not been re-validated; offline Windows builds from vendored sources are unverified (resolution-only dependency stubs). Full Windows runtime testing is pending.
 - This is not a claim of complete `rg.exe` compatibility.
 - Archive-only full-text search is not implemented; archive-backed record retrieval is implemented for reclassification and integrity verification.
 - The small-record benchmark remains net-negative; no universal compression ratio or production-readiness claim is made.

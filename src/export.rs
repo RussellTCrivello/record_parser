@@ -108,8 +108,9 @@ fn category_cell(row: &RecordRow, column: &str, redact: bool) -> Option<String> 
         if category == base {
             seen += 1;
             if seen == wanted {
-                let sensitive = is_sensitive_name(base) || value == "[REDACTED]";
-                return Some(if redact || sensitive { "[REDACTED]".to_string() } else { value.clone() });
+                // Exact stored values are exported by default; --redact
+                // substitutes [REDACTED] for sensitive categories.
+                return Some(if redact && is_sensitive_name(base) { "[REDACTED]".to_string() } else { value.clone() });
             }
         }
     }
@@ -157,7 +158,7 @@ fn output_path(vault: &Vault, o: &ExportOptions) -> Result<PathBuf> {
 }
 
 pub fn run_export(vault: &Vault, o: &ExportOptions) -> Result<ExportSummary> {
-    let rows = search::query_records(&vault.conn, &o.filters)?;
+    let rows = search::query_records(&vault.conn, &vault.key, &o.filters)?;
     let columns = if o.columns.is_empty() { dynamic_columns(&rows) } else { o.columns.clone() };
     let header: Vec<String> = columns.clone();
     let body: Vec<Vec<String>> = rows
