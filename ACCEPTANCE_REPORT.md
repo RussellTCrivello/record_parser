@@ -140,6 +140,20 @@ release binary.
 | Complete `rg.exe` compatibility | **Verified Incomplete** | Documented non-claim in README |
 | Small-record storage savings | **Verified Incomplete (negative)** | README's own measured small corpus is net-negative (metadata overhead > input); fresh Stage 6 numbers consistent. Corpus-dependent, honestly reported by `stats --storage-breakdown` |
 
+## Addendum — post-acceptance sensitive-value retention change
+
+After this report was written and PR #1 opened, the user directed that
+passwords (and the other sensitive categories) be kept **exactly** —
+case and special characters preserved. The Stage 5/7 statements above
+describe the acceptance-time behavior (hash-only storage, always-redacted
+output) and are superseded as follows: sensitive values are now retained
+by default, encrypted at rest, and shown exactly in search/export/content
+search; `--no-store-secrets` (scan/classify) restores hash-only storage
+and `[REDACTED]` output, `export --redact` withholds them per-export, and
+legacy hash-only rows backfill on reprocess/reclassify. A control-refresh
+throttle race (stamp at apply time) was also fixed. Suite: **28 tests**
+(new `password_preserved_exactly` e2e). All other classifications stand.
+
 ## PR readiness
 
 All code-side stages (2–7) are complete with permanent tests. Remaining open

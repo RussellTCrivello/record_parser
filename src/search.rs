@@ -33,7 +33,7 @@ pub struct RecordRow {
     pub duplicate_kind: Option<i64>,
 }
 
-pub fn query_records(conn: &rusqlite::Connection, f: &Filters) -> Result<Vec<RecordRow>> {
+pub fn query_records(conn: &rusqlite::Connection, key: &[u8], f: &Filters) -> Result<Vec<RecordRow>> {
     let mut conditions: Vec<String> = vec!["1 = 1".to_string()];
     let mut values: Vec<Value> = Vec::new();
 
@@ -99,14 +99,35 @@ pub fn query_records(conn: &rusqlite::Connection, f: &Filters) -> Result<Vec<Rec
     let mut dictionary: HashMap<i64, (Cat, String)> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT id, category, COALESCE(display, '[REDACTED]') FROM field_dictionary",
+            "SELECT id, category, display, nonce, ciphertext, tag FROM field_dictionary",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let code: i64 = row.get(1)?;
-            let display: String = row.get(2)?;
-            dictionary.insert(id, (Cat::from_code(code as i32), display));
+            let display: Option<String> = row.get(2)?;
+            let nonce: Option<Vec<u8>> = row.get(3)?;
+            let ciphertext: Option<Vec<u8>> = row.get(4)?;
+            let tag: Option<Vec<u8>> = row.get(5)?;
+            // Sensitive values are retained exactly (encrypted at rest) and
+            // decrypted for display. Hash-only rows (legacy vaults, or
+            // --no-store-secrets scans) have nothing to decrypt and remain
+            // [REDACTED].
+            let value = match display {
+                Some(d) => d,
+                None => match (nonce, ciphertext, tag) {
+                    (Some(n), Some(ct), Some(t)) if t.len() == 32 => {
+                        let mut tag32 = [0u8; 32];
+                        tag32.copy_from_slice(&t);
+                        match crate::util::decrypt(key, &n, &ct, &tag32) {
+                            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                            None => "[REDACTED]".to_string(),
+                        }
+                    }
+                    _ => "[REDACTED]".to_string(),
+                },
+            };
+            dictionary.insert(id, (Cat::from_code(code as i32), value));
         }
     }
 
@@ -166,24 +187,13 @@ struct Hit {
     classification: String,
 }
 
-/// Re-recognize a line only when it is about to be displayed, then replace
-/// sensitive values (including escaped forms) before anything is printed.
+/// Re-recognize a line when it is about to be displayed (for its
+/// classification). Sensitive values are retained exactly, so the line is
+/// shown verbatim -- nothing is replaced.
 fn redact_line(registry: &Registry, key: &[u8], line: &str) -> (String, String) {
     let analysis = registry.analyze(line, key, false);
-    let mut out = line.to_string();
-    for value in &analysis.sensitive_values {
-        if value.is_empty() {
-            continue;
-        }
-        let mut escaped = value.clone();
-        for ch in ['\\', '"', '\'', ';', ',', ':', '|', '='] {
-            escaped = escaped.replace(ch, &format!("\\{}", ch));
-        }
-        for variant in [value.clone(), escaped] {
-            out = out.replace(&variant, "[REDACTED]");
-        }
-    }
-    (out, analysis.classification)
+    let _ = &analysis.sensitive_values;
+    (line.to_string(), analysis.classification)
 }
 
 fn search_file(

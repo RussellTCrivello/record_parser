@@ -397,7 +397,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         [],
     )?;
     conn.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES ('store_secrets', '0')",
+        "INSERT OR IGNORE INTO meta(key, value) VALUES ('store_secrets', '1')",
         [],
     )?;
     conn.execute(

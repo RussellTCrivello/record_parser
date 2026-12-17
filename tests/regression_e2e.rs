@@ -530,3 +530,113 @@ fn zero_match_scan_exits_2() {
     assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), 0);
     assert!(integrity_ok(&conn));
 }
+
+/// Sensitive values are retained EXACTLY by default (encrypted at rest):
+/// case and special characters preserved in storage, search, and export.
+/// `--no-store-secrets` restores hash-only storage ([REDACTED] output), and
+/// legacy hash-only rows are backfilled when the file is reprocessed.
+/// Regression for the previous always-redact behavior, which discarded the
+/// recovered password's exact value.
+#[test]
+fn password_preserved_exactly() {
+    const PW: &str = "P@ss#W0rd!%xQ";
+    let tmp = TempDir::new("pwexact");
+    let corpus = tmp.sub("corpus");
+    fs::write(
+        corpus.join("a.log"),
+        format!("user=alice host=example.com password={PW}\nexample.com|bob|{PW}\n"),
+    )
+    .unwrap();
+    let logs = tmp.sub("logs");
+    let run = |vault: &Path, args: &[&str]| -> (bool, String) {
+        let out = Command::new(bin())
+            .arg("--vault")
+            .arg(vault)
+            .args(args)
+            .output()
+            .expect("run datavault");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+
+    // Default scan (no opt-in flags): retained encrypted, shown exactly.
+    let vault = tmp.path().join("vault");
+    let job = scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(120));
+    let conn = db(&vault);
+    assert_eq!(job_row(&conn, job).state, 1);
+    assert!(
+        count_where(
+            &conn,
+            "SELECT COUNT(*) FROM field_dictionary
+             WHERE category = 7 AND ciphertext IS NOT NULL AND display IS NULL"
+        ) >= 1,
+        "password must be stored encrypted (never plaintext display)"
+    );
+
+    let csv = tmp.path().join("out.csv");
+    let (ok, out) = run(&vault, &["export", "--format", "csv", "--output", csv.to_str().unwrap()]);
+    assert!(ok, "export failed: {out}");
+    let body = fs::read_to_string(&csv).unwrap();
+    assert!(body.contains(PW), "export must contain the exact password: {body}");
+    assert!(!body.contains("[REDACTED]"), "default export must not redact: {body}");
+
+    let (ok, out) = run(&vault, &["search", "--limit", "10"]);
+    assert!(ok, "search failed: {out}");
+    assert!(out.contains(PW), "metadata search must show the exact password: {out}");
+
+    // Legacy hash-only rows backfill on reprocess (--force rescan).
+    conn.execute(
+        "UPDATE field_dictionary SET nonce = NULL, ciphertext = NULL, tag = NULL WHERE category = 7",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        count_where(&conn, "SELECT COUNT(*) FROM field_dictionary WHERE category = 7 AND ciphertext IS NOT NULL"),
+        0
+    );
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["--force", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "force rescan");
+    assert!(status.success(), "force rescan failed: {status}");
+    assert!(
+        count_where(&conn, "SELECT COUNT(*) FROM field_dictionary WHERE category = 7 AND ciphertext IS NOT NULL") >= 1,
+        "reprocess must backfill encrypted retention into legacy rows"
+    );
+
+    // Opt-out: --no-store-secrets keeps hashes only and redacts output.
+    let vault2 = tmp.path().join("vault2");
+    let mut h = spawn_scan(&vault2, &corpus, &logs, &["--no-store-secrets", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "no-store scan");
+    assert!(status.success(), "no-store scan failed: {status}");
+    let conn2 = db(&vault2);
+    assert_eq!(
+        count_where(&conn2, "SELECT COUNT(*) FROM field_dictionary WHERE category = 7 AND ciphertext IS NOT NULL"),
+        0,
+        "opt-out scan must not retain sensitive values"
+    );
+    let csv2 = tmp.path().join("out2.csv");
+    let (ok, out) = run(&vault2, &["export", "--format", "csv", "--output", csv2.to_str().unwrap()]);
+    assert!(ok, "opt-out export failed: {out}");
+    let body2 = fs::read_to_string(&csv2).unwrap();
+    assert!(!body2.contains(PW), "opt-out export must not contain the password");
+    assert!(body2.contains("[REDACTED]"), "opt-out export must redact: {body2}");
+
+    // Content search over retained paths also shows the line verbatim.
+    let vault3 = tmp.path().join("vault3");
+    let mut h = spawn_scan(
+        &vault3,
+        &corpus,
+        &logs,
+        &["--mode", "reference", "--keep-source-paths", "-j", "1"],
+    );
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "reference scan");
+    assert!(status.success(), "reference scan failed: {status}");
+    let (ok, out) = run(&vault3, &["search", "--pattern", "alice", "--limit", "3"]);
+    assert!(ok, "content search failed: {out}");
+    assert!(out.contains(PW), "content search must show the exact line: {out}");
+}

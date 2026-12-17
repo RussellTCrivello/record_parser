@@ -44,7 +44,9 @@ impl Default for ScanConfig {
             batch_size: 500,
             buffer_kb: 64,
             compression_level: 6,
-            store_secrets: false,
+            // Sensitive values are retained exactly (encrypted at rest) by
+            // default; --no-store-secrets opts back into hash-only storage.
+            store_secrets: true,
             force: false,
             custom_recognizers: false,
             progress: true,
@@ -125,10 +127,19 @@ fn upsert_field(tx: &rusqlite::Transaction, f: &crate::recognize::Field) -> Resu
             Some((n, c, t)) => (Some(n.clone()), Some(c.clone()), Some(t.to_vec())),
             None => (None, None, None),
         };
+    // Upsert (not INSERT OR IGNORE): a row interned by an older scan with
+    // hash-only storage (no display/encryption) is backfilled here when the
+    // value is reprocessed with retention enabled, without disturbing rows
+    // that already carry a value.
     tx.execute(
-        "INSERT OR IGNORE INTO field_dictionary
+        "INSERT INTO field_dictionary
          (category, value_hash, display, nonce, ciphertext, tag)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(category, value_hash) DO UPDATE SET
+           display = COALESCE(field_dictionary.display, excluded.display),
+           nonce = COALESCE(field_dictionary.nonce, excluded.nonce),
+           ciphertext = COALESCE(field_dictionary.ciphertext, excluded.ciphertext),
+           tag = COALESCE(field_dictionary.tag, excluded.tag)",
         params![f.category.code(), f.value_hash.to_vec(), f.display, nonce, ct, tag],
     )?;
     let dict_id: i64 = tx.query_row(
@@ -629,6 +640,7 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
     db::pragmas(&scan_conn)?;
     db::set_meta(&scan_conn, "no_source_paths", if cfg.no_source_paths { "1" } else { "0" })?;
     db::set_meta(&scan_conn, "max_display_bytes", &cfg.max_display_bytes.to_string())?;
+    db::set_meta(&scan_conn, "store_secrets", if cfg.store_secrets { "1" } else { "0" })?;
     let shared = Arc::new(Mutex::new(scan_conn));
     let mut registry = Registry::new()?;
     if cfg.custom_recognizers {

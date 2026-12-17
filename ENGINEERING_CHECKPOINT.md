@@ -581,9 +581,42 @@ location, command, result, evidence, limitations.
 - VERDICT: PASS. PR description prepared for the user; PR NOT opened
   (awaiting explicit authorization).
 
+### Post-PR update — sensitive-value retention reversed (user direction)
+PR #1 opened on user authorization. User then directed: passwords must be
+kept EXACTLY (case-sensitive, special characters) -- the prior default
+(hash-only storage + always-[REDACTED] output) discarded the exact value
+from the vault (originals untouched throughout). Changes:
+- Default flipped: sensitive values retained encrypted at rest
+  (ScanConfig default true; scan/classify resolve
+  `store_secrets || !no_store_secrets` with new --no-store-secrets opt-out;
+  import inherits the default). Meta seed + per-scan meta now '1'.
+- Exact display: search::query_records takes the vault key and decrypts
+  dictionary rows for display (hash-only legacy rows stay [REDACTED]);
+  export category cells redact only under --redact (was: sensitive always
+  redacted, contradicting its own --redact flag semantics); content
+  search no longer replaces sensitive values (line verbatim).
+- Backfill: upsert_field is now an INSERT ... ON CONFLICT DO UPDATE with
+  COALESCE fills, so reprocessing/reclassifying a legacy hash-only row
+  populates display/encryption without disturbing retained rows.
+- ALSO FIXED (found by the new full-suite run): ControlState refresh
+  stamped its 400ms throttle at query START, so pollers arriving during
+  an in-flight refresh early-returned stale state (producer could submit
+  after cancel recorded; flaky cancel_before_start_empty_queue under
+  parallel load). Throttle now stamps at APPLY time; pollers during an
+  in-flight refresh query themselves. Test assertions unchanged (exact);
+  pipeline suite 9/9 stress runs pass. Production impact: cancel/pause
+  observability latency tightened to the documented bound.
+- New e2e password_preserved_exactly (case/specials exact in DB/export/
+  search/content-search; --no-store-secrets and --redact legs; legacy
+  backfill leg). Manual smoke verified the same legs beforehand.
+- README Security/export/storage sections rewritten to the new default.
+- Suite: 19 unit + 2 migration + 7 regression e2e = 28 passed.
+  (Env note: /tmp wiped again at session start; toolchain + 71-crate
+  vendor rebuilt from GitHub per locked versions, incl. dtolnay/* repo
+  remaps and smallvec/smallvec, BurntSushi/rust-csv renames.)
+
 ### Next task
-None outstanding in the 8-stage plan. Awaiting user decision:
-authorize PR, or direct follow-up on any Unverified/Blocked item
-(requires: Windows host for offline build/runtime; Rust 1.63 toolchain
-for MSRV check; original-incident reproduction requires the original
-environment -- Datavault trace remains in code for that).
+PR #1 open for user Windows local testing (genuine Windows build +
+runtime smoke still pending on their machine). Remaining Unverified/
+Blocked items unchanged: Windows offline build/runtime, Rust 1.63,
+original-incident root cause.

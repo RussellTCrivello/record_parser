@@ -69,7 +69,6 @@ impl ControlState {
             if inner.last_refresh.elapsed() < Duration::from_millis(400) {
                 return;
             }
-            inner.last_refresh = Instant::now();
             match inner.conn.clone() {
                 Some(c) => (c, inner.job_id),
                 None => return,
@@ -86,6 +85,7 @@ impl ControlState {
             .ok();
         let (lock, _) = &*self.inner;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_refresh = Instant::now();
         match state {
             Some(3) => inner.paused = true,
             Some(4) | Some(5) => {
