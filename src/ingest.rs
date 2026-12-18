@@ -33,6 +33,9 @@ pub struct ScanConfig {
     pub retry_limit: usize,
     pub shutdown_timeout_ms: u64,
     pub max_memory_mb: usize,
+    /// Aggregate throughput cap in records/second across all workers.
+    /// 0 = unlimited (full speed).
+    pub rate_limit_per_sec: usize,
 }
 
 impl Default for ScanConfig {
@@ -58,6 +61,112 @@ impl Default for ScanConfig {
             retry_limit: 0,
             shutdown_timeout_ms: 5000,
             max_memory_mb: 0,
+            rate_limit_per_sec: 0,
+        }
+    }
+}
+
+/// Bounded memoization for the two dictionary lookups every record needs
+/// (field values and classifications). The first encounter of a value still
+/// runs the real upsert -- including the legacy hash-only backfill in
+/// `upsert_field` -- later encounters reuse the id without SQL. Once the cap
+/// is reached, lookups fall through to SQL, so memory stays bounded no
+/// matter how many distinct values a corpus contains.
+const DICT_CACHE_LIMIT: usize = 1 << 18;
+
+pub struct DictCache {
+    fields: Mutex<HashMap<(i32, [u8; 16]), i64>>,
+    classes: Mutex<HashMap<(String, String), i64>>,
+}
+
+impl Default for DictCache {
+    fn default() -> Self {
+        DictCache {
+            fields: Mutex::new(HashMap::new()),
+            classes: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl DictCache {
+    fn classification_id(
+        &self,
+        tx: &rusqlite::Transaction,
+        classification: &str,
+        tags: &str,
+    ) -> Result<i64> {
+        let key = (classification.to_string(), tags.to_string());
+        {
+            let g = self.classes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = g.get(&key) {
+                return Ok(*id);
+            }
+        }
+        let id = classification_id(tx, classification, tags)?;
+        let mut g = self.classes.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() < DICT_CACHE_LIMIT {
+            g.insert(key, id);
+        }
+        Ok(id)
+    }
+
+    fn field_id(&self, tx: &rusqlite::Transaction, f: &crate::recognize::Field) -> Result<i64> {
+        let key = (f.category.code(), f.value_hash);
+        {
+            let g = self.fields.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = g.get(&key) {
+                return Ok(*id);
+            }
+        }
+        let id = upsert_field(tx, f)?;
+        let mut g = self.fields.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() < DICT_CACHE_LIMIT {
+            g.insert(key, id);
+        }
+        Ok(id)
+    }
+}
+
+/// Shared token-bucket throttle capping aggregate scan throughput at a
+/// records/second rate across all workers (the user-facing "processing
+/// speed" control). Unset/zero means unlimited. Sleeps happen in short
+/// slices outside the lock so pause/cancel stay responsive.
+pub struct RateLimiter {
+    rate: f64,
+    state: Mutex<(Instant, f64)>,
+}
+
+impl RateLimiter {
+    pub fn new(rate_per_sec: f64) -> Self {
+        let rate = rate_per_sec.max(0.0);
+        RateLimiter {
+            rate,
+            state: Mutex::new((Instant::now(), rate)),
+        }
+    }
+
+    pub fn acquire(&self, tokens: f64, control: &crate::pipeline::ControlState) {
+        if self.rate <= 0.0 || tokens <= 0.0 {
+            return;
+        }
+        loop {
+            let wait = {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let elapsed = now.duration_since(g.0).as_secs_f64();
+                let cap = self.rate.max(tokens);
+                g.1 = (g.1 + elapsed * self.rate).min(cap);
+                g.0 = now;
+                if g.1 >= tokens {
+                    g.1 -= tokens;
+                    return;
+                }
+                Duration::from_secs_f64((tokens - g.1) / self.rate)
+            };
+            if control.is_cancelled() {
+                return;
+            }
+            std::thread::sleep(wait.min(Duration::from_millis(50)));
         }
     }
 }
@@ -130,8 +239,9 @@ fn upsert_field(tx: &rusqlite::Transaction, f: &crate::recognize::Field) -> Resu
     // Upsert (not INSERT OR IGNORE): a row interned by an older scan with
     // hash-only storage (no display/encryption) is backfilled here when the
     // value is reprocessed with retention enabled, without disturbing rows
-    // that already carry a value.
-    tx.execute(
+    // that already carry a value. RETURNING collapses the upsert + SELECT
+    // pair into one statement with identical semantics.
+    let dict_id: i64 = tx.query_row(
         "INSERT INTO field_dictionary
          (category, value_hash, display, nonce, ciphertext, tag)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -139,12 +249,9 @@ fn upsert_field(tx: &rusqlite::Transaction, f: &crate::recognize::Field) -> Resu
            display = COALESCE(field_dictionary.display, excluded.display),
            nonce = COALESCE(field_dictionary.nonce, excluded.nonce),
            ciphertext = COALESCE(field_dictionary.ciphertext, excluded.ciphertext),
-           tag = COALESCE(field_dictionary.tag, excluded.tag)",
+           tag = COALESCE(field_dictionary.tag, excluded.tag)
+         RETURNING id",
         params![f.category.code(), f.value_hash.to_vec(), f.display, nonce, ct, tag],
-    )?;
-    let dict_id: i64 = tx.query_row(
-        "SELECT id FROM field_dictionary WHERE category = ?1 AND value_hash = ?2",
-        params![f.category.code(), f.value_hash.to_vec()],
         |r| r.get(0),
     )?;
     Ok(dict_id)
@@ -162,11 +269,25 @@ fn pack_analysis_fields(
     Ok(pack_fields(&entries))
 }
 
+fn pack_analysis_fields_cached(
+    tx: &rusqlite::Transaction,
+    cache: &DictCache,
+    analysis: &Analysis,
+) -> Result<(Vec<u8>, i64)> {
+    let mut entries = Vec::with_capacity(analysis.fields.len());
+    for f in &analysis.fields {
+        let dict_id = cache.field_id(tx, f)?;
+        entries.push((f.index, dict_id, f.confidence, f.ambiguous, f.category.code()));
+    }
+    Ok(pack_fields(&entries))
+}
+
 fn insert_batch(
     conn: &Arc<Mutex<Connection>>,
     source_id: i64,
     content_id: Option<i64>,
     drafts: &[Draft],
+    cache: &DictCache,
 ) -> Result<()> {
     let mut guard = lock(conn);
     let tx = guard.transaction()?;
@@ -180,8 +301,8 @@ fn insert_batch(
 
         for d in drafts {
             let a = &d.analysis;
-            let class_id = classification_id(&tx, &a.classification, &a.tags.join("|"))?;
-            let (field_data, category_mask) = pack_analysis_fields(&tx, a)?;
+            let class_id = cache.classification_id(&tx, &a.classification, &a.tags.join("|"))?;
+            let (field_data, category_mask) = pack_analysis_fields_cached(&tx, cache, a)?;
             let record_status = if a.tags.contains(&"INVALID") { 1 } else { 0 };
             ins_record.execute(params![
                 source_id,
@@ -389,6 +510,8 @@ fn process_file(
     job_id: i64,
     progress: &Arc<Mutex<Progress>>,
     control: &crate::pipeline::ControlState,
+    cache: &DictCache,
+    rate: Option<&RateLimiter>,
 ) -> Result<FileStat> {
     let path_str = path.to_string_lossy().into_owned();
     let snap = progress_lock(progress).start_file(path);
@@ -412,10 +535,19 @@ fn process_file(
         }
     }
     let stored_path = stored_source_key(&path_str, key, cfg.no_source_paths);
-    let (content_id, created) = {
-        let guard = lock(conn);
-        archive::put_content(&guard, vault_root, path, cfg.mode, cfg.compression_level, !cfg.no_source_paths)?
-    };
+    // Hashing, candidate byte comparison, and payload compression inside
+    // put_content_parallel run WITHOUT holding the shared connection lock;
+    // only short SQL phases take it. Workers therefore overlap whole-file
+    // IO instead of serializing on it (previously the entire put_content,
+    // including DEFLATE of the payload, ran under the global lock).
+    let (content_id, created) = archive::put_content_parallel(
+        conn,
+        vault_root,
+        path,
+        cfg.mode,
+        cfg.compression_level,
+        !cfg.no_source_paths,
+    )?;
 
     let guard = lock(conn);
     let existing: Option<(i64, i64)> = guard
@@ -499,7 +631,10 @@ fn process_file(
             control.wait_if_paused()?;
             let count = batch.len();
             total += count;
-            insert_batch(conn, source_id, cid, &batch)?;
+            if let Some(rl) = rate {
+                rl.acquire(count as f64, control);
+            }
+            insert_batch(conn, source_id, cid, &batch, cache)?;
             batch.clear();
             let next_offset = offset + raw_len;
             let snap = progress_lock(progress).add_records(count, (next_offset - progress_offset) as u64);
@@ -511,7 +646,10 @@ fn process_file(
     if !batch.is_empty() {
         let count = batch.len();
         total += count;
-        insert_batch(conn, source_id, cid, &batch)?;
+        if let Some(rl) = rate {
+            rl.acquire(count as f64, control);
+        }
+        insert_batch(conn, source_id, cid, &batch, cache)?;
         batch.clear();
         let snap = progress_lock(progress).add_records(count, (offset - progress_offset) as u64);
         emit_progress(snap, conn, job_id);
@@ -773,6 +911,12 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
     let root = vault.root.clone();
     let registry = Arc::new(registry);
     let cfg = cfg.clone();
+    let cache = Arc::new(DictCache::default());
+    let rate_limiter = if cfg.rate_limit_per_sec > 0 {
+        Some(Arc::new(RateLimiter::new(cfg.rate_limit_per_sec as f64)))
+    } else {
+        None
+    };
     let pipe_cfg = crate::pipeline::PipelineConfig {
         workers: cfg.threads,
         queue_capacity: effective_queue_capacity(&cfg),
@@ -794,8 +938,10 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
             let failed = failed.clone();
             let cfg = cfg.clone();
             let control = control.clone();
+            let cache = cache.clone();
+            let rate_limiter = rate_limiter.clone();
             move |(path, fp): (PathBuf, [u8; 32])| {
-                let res = process_file(&shared, &root, &key, &registry, &path, fp, &cfg, job_id, &progress, &control);
+                let res = process_file(&shared, &root, &key, &registry, &path, fp, &cfg, job_id, &progress, &control, &cache, rate_limiter.as_deref());
                 match res {
                     Ok(stat) => {
                         let mut t = totals.lock().unwrap_or_else(|e| e.into_inner());

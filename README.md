@@ -4,6 +4,8 @@
 
 The executable is `datavault` on Linux and `datavault.exe` on Windows.
 
+**Complete command reference:** [COMMAND_REFERENCE.md](COMMAND_REFERENCE.md) documents every command — verbatim `--help` text plus every setting, default, and behaviour.
+
 ## Implemented capabilities
 
 - Recursive multi-root discovery with extension, include/exclude, hidden-file, symlink, and depth controls.
@@ -81,11 +83,11 @@ numerical_id, account_id, timestamp, token, api_key, access_token,
 password_hash, password, metadata, unknown
 ```
 
-Only categories present in the result are included. Repeated categories receive `_2`, `_3`, and so on. Sensitive values are exported exactly as stored unless `--redact` is given. Use `--columns` to select a subset; `--columns fields` explicitly requests the combined field list.
+Only categories present in the result are included. Every category gets exactly one uniquely-named column: when a record contains several values of the same category (two URLs, three emails, ...), they are joined into that category's single cell with ` | ` (exact duplicates collapse to one) instead of spilling into `url_2`-style overflow columns. Sensitive values are exported exactly as stored unless `--redact` is given. Use `--columns` to select a subset; legacy overflow names such as `url_2` are folded back to their category, and `--columns fields` explicitly requests the combined field list.
 
 ## Worker pipeline and job control
 
-Ingestion uses a bounded producer/worker pipeline rather than an unbounded fan-out. `--threads` selects workers, `--queue-capacity` applies backpressure, and `--max-memory-mb` can further reduce the queue. `--retry-limit` requeues failed files, and `--shutdown-timeout-ms` controls how long workers are given to finish current jobs.
+Ingestion uses a bounded producer/worker pipeline rather than an unbounded fan-out. `-j`/`--threads` (alias `--workers`) selects how many files are processed simultaneously; the default `0` uses all CPU cores. Workers overlap whole-file IO: hashing, byte comparison, and payload compression run outside the shared database lock, so throughput scales with worker count instead of serializing on the first file. `--rate-limit RECORDS_PER_SECOND` caps aggregate processing speed across all workers (`0` = unlimited, the default). `--queue-capacity` applies backpressure, and `--max-memory-mb` can further reduce the queue. `--retry-limit` requeues failed files, and `--shutdown-timeout-ms` controls how long workers are given to finish current jobs.
 
 `datavault jobs` lists live job state, files, and records. `datavault jobs --watch N` refreshes those metrics every second for N seconds. `datavault control --job ID --pause`, `--resume`, or `--cancel` updates the persistent control plane; workers poll it and pause or stop at batch boundaries. Completed, interrupted, paused, cancel-requested, and cancelled states are distinguished.
 
