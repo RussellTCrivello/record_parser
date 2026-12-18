@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,81 +39,112 @@ const CATEGORY_ORDER: &[&str] = &[
     "password_hash", "password", "metadata", "unknown",
 ];
 
-/// Default exports are wide, not a single combined `fields` string. Each
-/// detected category gets its own column; repeated categories get _2, _3, etc.
+/// Separator joining several values of one category inside its single
+/// export cell (exact-duplicate values collapse to one).
+const VALUE_JOINER: &str = " | ";
+
+/// Default exports are wide, not a single combined `fields` string: exactly
+/// one column per detected category, names unique. When a record carries
+/// several values of the same category (two URLs, three emails, ...), they
+/// are joined into that category's single cell with `VALUE_JOINER` instead
+/// of spilling into `url_2`-style overflow columns.
 fn dynamic_columns(rows: &[RecordRow]) -> Vec<String> {
-    let mut max_occurrences: HashMap<&str, usize> = HashMap::new();
+    let mut present: Vec<&str> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for row in rows {
-        let mut local: HashMap<&str, usize> = HashMap::new();
         for (category, _) in &row.fields {
-            let occurrence = local.entry(category.as_str()).or_insert(0);
-            *occurrence += 1;
-            let max = max_occurrences.entry(category.as_str()).or_insert(0);
-            if *occurrence > *max {
-                *max = *occurrence;
+            if seen.insert(category.as_str()) {
+                present.push(category.as_str());
             }
         }
     }
-
     let include_source = rows
         .iter()
         .any(|row| !row.path.is_empty() && !row.path.starts_with("hmac:"));
-    let mut columns: Vec<String> = BASE_COLUMNS
-        .iter()
-        .filter(|column| **column != "source" || include_source)
-        .map(|c| c.to_string())
-        .collect();
-    let mut append = |category: &str, count: usize| {
-        for occurrence in 1..=count {
-            columns.push(if occurrence == 1 {
-                category.to_string()
-            } else {
-                format!("{}_{}", category, occurrence)
-            });
+    let mut columns: Vec<String> = Vec::new();
+    let push = |column: &str, columns: &mut Vec<String>| {
+        if !columns.iter().any(|c| c == column) {
+            columns.push(column.to_string());
         }
     };
+    for column in BASE_COLUMNS {
+        if *column == "source" && !include_source {
+            continue;
+        }
+        push(column, &mut columns);
+    }
     for &category in CATEGORY_ORDER {
-        if let Some(&count) = max_occurrences.get(category) {
-            append(category, count);
+        if seen.contains(category) {
+            push(category, &mut columns);
         }
     }
-    let mut extra: Vec<&str> = max_occurrences
-        .keys()
-        .copied()
+    let mut extra: Vec<&str> = present
+        .into_iter()
         .filter(|category| !CATEGORY_ORDER.contains(category))
         .collect();
     extra.sort();
     for category in extra {
-        append(category, max_occurrences[category]);
+        push(category, &mut columns);
     }
     columns
 }
 
-fn split_occurrence(column: &str) -> (&str, usize) {
-    if let Some(pos) = column.rfind('_') {
-        if let Ok(n) = column[pos + 1..].parse::<usize>() {
-            if n > 0 {
-                return (&column[..pos], n);
-            }
+/// Normalize user-specified `--columns` to the consolidated scheme: legacy
+/// overflow names (`url_2`, `email_3`, ...) fold back to their category,
+/// and the result is deduplicated so header names stay unique.
+fn normalize_columns(requested: &[String], rows: &[RecordRow]) -> Vec<String> {
+    let mut categories: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for row in rows {
+        for (category, _) in &row.fields {
+            categories.insert(category.as_str());
         }
     }
-    (column, 1)
+    for &category in CATEGORY_ORDER {
+        categories.insert(category);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for column in requested {
+        let normalized: &str = match column.rfind('_') {
+            Some(pos)
+                if column[pos + 1..]
+                    .parse::<usize>()
+                    .map(|n| n > 0)
+                    .unwrap_or(false) =>
+            {
+                let base = &column[..pos];
+                if categories.contains(base) {
+                    base
+                } else {
+                    column.as_str()
+                }
+            }
+            _ => column.as_str(),
+        };
+        if !out.iter().any(|c| c == normalized) {
+            out.push(normalized.to_string());
+        }
+    }
+    out
 }
 
 fn category_cell(row: &RecordRow, column: &str, redact: bool) -> Option<String> {
-    let (base, wanted) = split_occurrence(column);
-    let mut seen = 0;
+    let sensitive = redact && is_sensitive_name(column);
+    let mut values: Vec<&str> = Vec::new();
     for (category, value) in &row.fields {
-        if category == base {
-            seen += 1;
-            if seen == wanted {
-                // Exact stored values are exported by default; --redact
-                // substitutes [REDACTED] for sensitive categories.
-                return Some(if redact && is_sensitive_name(base) { "[REDACTED]".to_string() } else { value.clone() });
+        if category == column {
+            // Exact stored values are exported by default; --redact
+            // substitutes [REDACTED] for sensitive categories.
+            let v = if sensitive { "[REDACTED]" } else { value.as_str() };
+            if !values.contains(&v) {
+                values.push(v);
             }
         }
     }
-    None
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(VALUE_JOINER))
+    }
 }
 
 fn cell_for(row: &RecordRow, column: &str, redact: bool) -> String {
@@ -159,7 +189,7 @@ fn output_path(vault: &Vault, o: &ExportOptions) -> Result<PathBuf> {
 
 pub fn run_export(vault: &Vault, o: &ExportOptions) -> Result<ExportSummary> {
     let rows = search::query_records(&vault.conn, &vault.key, &o.filters)?;
-    let columns = if o.columns.is_empty() { dynamic_columns(&rows) } else { o.columns.clone() };
+    let columns = if o.columns.is_empty() { dynamic_columns(&rows) } else { normalize_columns(&o.columns, &rows) };
     let header: Vec<String> = columns.clone();
     let body: Vec<Vec<String>> = rows
         .iter()

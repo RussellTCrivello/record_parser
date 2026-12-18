@@ -178,7 +178,16 @@ where
     let active = Arc::new(AtomicUsize::new(0));
     let received = Arc::new(AtomicUsize::new(0));
     let discarded = Arc::new(AtomicUsize::new(0));
-    let worker_count = if config.workers == 0 { 4 } else { config.workers };
+    // 0 workers = all available cores (falls back to 4 when the core count
+    // cannot be determined). Explicit counts are clamped to a sane maximum
+    // so a stray huge value cannot exhaust thread stacks.
+    let worker_count = if config.workers == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    } else {
+        config.workers.min(1024)
+    };
     let mut handles = Vec::new();
 
     for _ in 0..worker_count {

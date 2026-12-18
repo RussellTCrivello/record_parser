@@ -87,8 +87,10 @@ struct ScanArgs {
     follow_links: bool,
     #[clap(long, default_value_t = 64)]
     max_depth: usize,
-    #[clap(short = 'j', long, default_value_t = 0, help = "Rayon workers; 0 = all cores")]
+    #[clap(short = 'j', long, visible_alias = "workers", default_value_t = 0, help = "Parallel scan workers; 0 = all cores")]
     threads: usize,
+    #[clap(long, default_value_t = 0, value_name = "RECORDS_PER_SECOND", help = "Cap aggregate processing speed at N records/second across all workers (0 = unlimited)")]
+    rate_limit: usize,
     #[clap(long, default_value_t = 500, help = "Records per insert transaction")]
     batch_size: usize,
     #[clap(long, default_value_t = 64, help = "Read buffer size in KiB")]
@@ -340,6 +342,7 @@ fn build_scan_config(a: &ScanArgs, mode: Mode, roots: Vec<PathBuf>) -> ingest::S
     cfg.walk.follow_links = a.follow_links;
     cfg.walk.max_depth = a.max_depth;
     cfg.threads = a.threads;
+    cfg.rate_limit_per_sec = a.rate_limit;
     cfg.batch_size = a.batch_size;
     cfg.buffer_kb = a.buffer_kb;
     cfg.compression_level = a.compression_level.clamp(1, 9);

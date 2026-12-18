@@ -640,3 +640,117 @@ fn password_preserved_exactly() {
     assert!(ok, "content search failed: {out}");
     assert!(out.contains(PW), "content search must show the exact line: {out}");
 }
+
+/// Export consolidation: repeated categories in one record (two URLs, two
+/// emails) land in a SINGLE uniquely-named column with values joined by
+/// " | " (exact duplicates collapse) -- never url_2/email_2 overflow
+/// columns, and never duplicate header names. Legacy overflow names given
+/// via --columns fold back to their category.
+#[test]
+fn export_single_column_per_category() {
+    let tmp = TempDir::new("exportcols");
+    let corpus = tmp.sub("corpus");
+    fs::write(
+        corpus.join("a.log"),
+        "INFO user=alice email=alice@one.example email=bob@two.example url=https://one.example/a url=https://two.example/b\n\
+         INFO user=bob email=carol@one.example url=https://one.example/a url=https://one.example/a\n",
+    )
+    .unwrap();
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let job = scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(120));
+    let conn = db(&vault);
+    assert_eq!(job_row(&conn, job).state, 1);
+
+    let run = |args: &[&str]| -> (bool, String) {
+        let out = Command::new(bin())
+            .arg("--vault")
+            .arg(&vault)
+            .args(args)
+            .output()
+            .expect("run datavault");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+
+    let csv_path = tmp.path().join("out.csv");
+    let (ok, out) = run(&["export", "--format", "csv", "--output", csv_path.to_str().unwrap()]);
+    assert!(ok, "export failed: {out}");
+    let body = fs::read_to_string(&csv_path).unwrap();
+    let body = body.trim_start_matches('\u{feff}');
+    let mut lines = body.lines();
+    let header: Vec<&str> = lines.next().expect("header").split(',').collect();
+    let unique: std::collections::HashSet<&&str> = header.iter().collect();
+    assert_eq!(header.len(), unique.len(), "duplicate column names: {header:?}");
+    assert!(header.contains(&"url"), "missing url column: {header:?}");
+    assert!(header.contains(&"email"), "missing email column: {header:?}");
+    assert!(
+        !header.iter().any(|c| c.ends_with("_2") || c.ends_with("_3")),
+        "overflow columns present: {header:?}"
+    );
+    let url_idx = header.iter().position(|c| *c == "url").unwrap();
+    let email_idx = header.iter().position(|c| *c == "email").unwrap();
+    let line_idx = header.iter().position(|c| *c == "line").unwrap();
+    let mut by_line: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let cells: Vec<&str> = line.split(',').collect();
+        by_line.insert(cells[line_idx], cells);
+    }
+    let row1 = &by_line["1"];
+    assert_eq!(row1[url_idx], "https://one.example/a | https://two.example/b");
+    assert_eq!(row1[email_idx], "alice@one.example | bob@two.example");
+    let row2 = &by_line["2"];
+    assert_eq!(row2[url_idx], "https://one.example/a", "exact duplicates must collapse");
+
+    // Legacy overflow column names fold back to their category and dedupe.
+    let csv2 = tmp.path().join("out2.csv");
+    let (ok, out) = run(&[
+        "export",
+        "--format",
+        "csv",
+        "--output",
+        csv2.to_str().unwrap(),
+        "--columns",
+        "url_2,email,url",
+    ]);
+    assert!(ok, "legacy-columns export failed: {out}");
+    let body2 = fs::read_to_string(&csv2).unwrap();
+    let first = body2.trim_start_matches('\u{feff}').lines().next().unwrap();
+    let header2: Vec<&str> = first.split(',').collect();
+    assert_eq!(header2, vec!["url", "email"], "legacy columns must normalize uniquely");
+}
+
+/// --rate-limit caps aggregate throughput (the adjustable processing-speed
+/// control): a scan that finishes in well under a second unlimited must
+/// take proportionally longer, while indexing exactly the same records.
+#[test]
+fn rate_limit_caps_throughput() {
+    let tmp = TempDir::new("ratelimit");
+    let corpus = tmp.sub("corpus");
+    let logs = tmp.sub("logs");
+    write_corpus(&corpus, 4, 1000); // 4000 records
+    let vault = tmp.path().join("vault");
+    let started = Instant::now();
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["--rate-limit", "1000"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "rate-limited scan");
+    let elapsed = started.elapsed();
+    assert!(status.success(), "rate-limited scan failed: {status}");
+    // 4000 records at 1000/s with a 1000-token burst takes ~3s; assert a
+    // conservative lower bound (loaded machines only make it slower).
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "rate limit not enforced: {elapsed:?}"
+    );
+    let conn = db(&vault);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), 4000);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM processing_errors"), 0);
+}
