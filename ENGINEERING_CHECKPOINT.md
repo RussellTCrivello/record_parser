@@ -620,3 +620,122 @@ PR #1 open for user Windows local testing (genuine Windows build +
 runtime smoke still pending on their machine). Remaining Unverified/
 Blocked items unchanged: Windows offline build/runtime, Rust 1.63,
 original-incident root cause.
+
+### Update 2026-12-16 (later session): PR #1 merged; user Windows verification PASS
+
+- PR #1 MERGED by user (merge commit `adfd5c8` on `main`).
+- User built and tested on genuine Windows twice: PASS, 28/28 suite
+  (real `windows-sys 0.61.2` graph -- not the sandbox stubs). The
+  "Windows runtime Unverified" and "Windows offline build Blocked"
+  items from Stage 8 are CLOSED for the user's environment (a Windows
+  build with network/crates.io access + MSVC std works); the sandbox
+  offline cross-build remains impossible here and is irrelevant.
+- One warning on their build (`unused_mut` in
+  ControlState::refresh snapshot block) -- removed, committed/pushed
+  `1b92aba`, 0 warnings.
+
+### Update 2026-12-16 (later session): scan speed controls + export consolidation
+
+User direction: (a) adjustable worker count + max-processing-speed control
+for scans; (b) exports must have exactly ONE column per category (no
+`url_2`, `url_3`, ... overflow columns).
+
+#### Bottleneck found (inspection, then confirmed by benchmarks)
+`archive::put_content` ran the WHOLE body -- file hash, candidate read/compare,
+block compression, `.blk` temp write -- under the single global DB mutex.
+Default scans are Archive mode (`apply_path_policy` upgrades reference-only
+when paths are dropped), so the path was always hot; parallelism past ~2 was
+flat (baseline 300k corpus: j1=50.78s, j2=36.95s, j4=38.57s hybrid).
+Also confirmed: `export.rs` emitted `cat_2`, `cat_3`... columns per
+category occurrence.
+
+#### Changes (commit `2b7ccb7`, 7 files +786/-208)
+- `src/archive.rs`: split `put_content` into lock-free `prepare_blocks`
+  (hash/read/compress/write temp `.blk`) + short locked SQL commit
+  (`put_content_parallel`), with a race loop (re-fetch candidates and
+  retry if another worker inserted the same content first; discard temp).
+  New content's `.blk` is published by atomic rename; the temp is discarded
+  when the content already exists (dedup preserved exactly).
+- `src/ingest.rs`: `DictCache` skips repeat field-dictionary SQL after first
+  encounter per (category,value-hash) per worker (first encounter still runs
+  the real upsert, so encrypted-value backfill semantics are preserved);
+  `upsert_field` collapsed to a single `INSERT ... ON CONFLICT ... RETURNING
+  id`; aggregate token-bucket `RateLimiter` (<=50ms sleep slices,
+  cancellable) behind new `ScanConfig.rate_limit_per_sec` (0 = unlimited).
+- `src/main.rs`: scan `import` share `-j/--threads N` (visible alias
+  `--workers`); new `--rate-limit <N>` (records/sec, 0 = unlimited; rejected
+  with `import`, which has no such flag by design -- import uses defaults).
+- `src/pipeline.rs`: workers `0` now means ALL cores
+  (`available_parallelism`, fallback 4; explicit values clamped to 1024).
+- `src/export.rs`: exactly one column per category present in the result
+  (requested `cat_N` folds to base `cat`, deduped); cell = values in row
+  order with exact duplicates removed, joined `" | "`; user-requested
+  column order preserved; `--redact` applies per value.
+- Tests: 2 new e2e -- `export_single_column_per_category`,
+  `rate_limit_caps_throughput` (4000 rec @ 1000/s asserts >=1.5s wall).
+- Pre-existing bug fixed in passing: duplicate EMPTY files in archive mode
+  errored "No such file or directory" (baseline reproduced it -- not a
+  regression from this work). `equals_candidate` now treats two 0-byte
+  candidates as byte-equal (`reference_path==""` no longer falls through
+  to `files_equal("")`); verify PASS afterwards.
+
+#### Evidence (release binary, 2-core sandbox, 300,000-record corpus)
+- Baseline: hybrid j1=50.78 j2=36.95 j4=38.57s; reference j1=46.73 j2=38.44
+  j4=37.64s. New: hybrid j1=40.06 j2=31.06 j4=31.09s; reference j2=30.37s
+  (~16-19% faster j1/j2; main wins = real multicore scaling where j4 was
+  previously flat/worse, + all-cores default).
+- Equivalence gauntlet vs baseline binary on identical corpora: PASS --
+  `content_objects` (100 rows), `archive_blocks` (500), `.blk` bytes,
+  `source_files` identical; `field_dictionary` per-category counts and
+  display multisets equal (per-row `value_hash` is keyed per-vault, so
+  cross-vault raw hash comparison is meaningless); CSV values equal under
+  the consolidation rule (base cell = old `url` + `url_2`... joined
+  `" | "`, deduped); header unique, no `_N` columns; XLSX single column.
+- Race stress: 60 identical files x 2000 lines converge to ref_count=60,
+  `verify` PASS. Cancel remains prompt. Default-workers run exact.
+- Rate limit measured: 10k records @1000/s = 9.2s, @200/s = 49.1s,
+  unlimited = 0.7s; record counts exact in all cases.
+- Full suite: 30/30 PASS (19 unit + 2 migration + 9 e2e), 0 warnings.
+
+#### Design notes / honest limits
+- Rate limiting throttles record processing (token per record, aggregate
+  across workers); discovery/hashing of unchanged files is not throttled
+  (there is nothing to throttle -- no records are produced). On a fully
+  unchanged corpus `--rate-limit` has no observable effect.
+- Writer coalescing (larger commit batches) was re-investigated and again
+  NOT adopted: after the lock-free preparation the remaining lock hold is
+  short SQL only; coalescing would trade cancellation responsiveness and
+  durability granularity for unmeasured gain.
+
+### Update 2026-12-16 (later session): complete command reference documentation
+
+`COMMAND_REFERENCE.md` (1157 lines) added and linked from README:
+every command's VERBATIM `--help` text (captured from the built release
+binary, verified byte-identical for root and all 17 subcommands) plus a
+per-setting table (syntax, default, effect) sourced from the code --
+including globals (`--vault` resolution order, `DATAVAULT_HOME`,
+`DATAVAULT_TRACE`), exit codes (0 ok / 1 runtime / 2 usage / 3 verify
+FAIL), storage modes + path-policy upgrade, the 18 field categories,
+job states, vault meta keys, per-command behaviour side effects
+(search filter semantics and output formats, stats JSON keys, verify
+exit-code triggers, backup/restore file semantics, `--integrity` being
+a no-op, `--compact` == `--vacuum`, `classify --limit` head-of-table
+window), and a vault-layout appendix. Two documentation errors caught
+and fixed during verification: there is NO `--category` alias for
+`--type` (clap rejects it -- only `--type` exists), and
+`datavault help --help` is a clap error (the `help` subcommand prints
+root help and takes an optional subcommand name).
+
+### Current state / open items
+- Branch `arena/59d58ca1-record-parser`: HEAD = `2b7ccb7` (speed/export)
+  + docs commit on top; pushed. `main` = `adfd5c8` (PR #1 merge).
+- Suite: 30/30 PASS locally. User-side Windows build of THIS branch not
+  yet run (previous Windows PASS was pre-speed/export code) -- recommend
+  a Windows rebuild + `cargo test` + quick scan/export/rate-limit smoke.
+- Unverified (unchanged): original "206 discovered, 0 indexed" incident
+  root cause (never reproduced; `DATAVAULT_TRACE=1` retained); Rust 1.63
+  compilation.
+- Documented incomplete (unchanged): archive-only full-text content
+  search (no stored paths to grep -- use `--keep-source-paths` + reference
+  mode); PostgreSQL; full rg.exe compatibility; export materialises the
+  full result set in memory.
