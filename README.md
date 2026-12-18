@@ -4,6 +4,8 @@
 
 The executable is `datavault` on Linux and `datavault.exe` on Windows.
 
+**Complete command reference:** [COMMAND_REFERENCE.md](COMMAND_REFERENCE.md) documents every command — verbatim `--help` text plus every setting, default, and behaviour.
+
 ## Implemented capabilities
 
 - Recursive multi-root discovery with extension, include/exclude, hidden-file, symlink, and depth controls.
