@@ -739,3 +739,24 @@ root help and takes an optional subcommand name).
   search (no stored paths to grep -- use `--keep-source-paths` + reference
   mode); PostgreSQL; full rg.exe compatibility; export materialises the
   full result set in memory.
+
+### Update 2026-12-16 (later session): v1.0.0 release
+
+- User updated their Windows clone to `cdc5cae` (discarded their local
+  duplicate of the `1b92aba` one-liner, then checkout+pull): release
+  build compiled, **30/30 tests pass on genuine Windows**, `--version`
+  clean, `scan --help` shows `--workers` alias + `--rate-limit`.
+  The speed/export branch is now Windows-verified end to end.
+- Version bumped 0.1.0 -> 1.0.0 (Cargo.toml; Cargo.lock root-package
+  entry only, header restored to v3). COMMAND_REFERENCE.md version
+  strings updated; root/version help blocks re-verified byte-identical
+  against the rebuilt binary.
+- DOC BUG FOUND + fixed during release checks: the `help` section's
+  code fence was never closed (a splice-script error when the section
+  was corrected in the docs session), so the Settings table and
+  Appendix header rendered inside the code block. Fence pairing scan
+  now: 44 fences alternating, 22 text blocks, root help verbatim x2.
+  (Present in committed 33dcc56; fixed pre-release.)
+- Release process: PR from arena/59d58ca1-record-parser to main,
+  merge commit, tag `v1.0.0` on the merge commit, GitHub Release with
+  Linux x86_64 binary asset. Suite re-verified pre-commit: 30/30.

@@ -1,6 +1,6 @@
 # datavault — Complete Command Reference
 
-`datavault` 0.1.0 is a storage-first, deduplicating record index: it discovers
+`datavault` 1.0.0 is a storage-first, deduplicating record index: it discovers
 text files, recognises structured values inside each line (URLs, emails,
 domains, IPs, credentials, tokens, …), stores a compact dictionary-encoded
 index in SQLite, keeps original payloads in a compressed block archive, and
@@ -8,7 +8,7 @@ produces on-demand CSV/XLSX exports.
 
 This document covers **every command** and **every setting of every command**.
 For each command it first reproduces the full `--help` text exactly as printed
-by the built binary (`datavault 0.1.0`), followed by a complete description of
+by the built binary (`datavault 1.0.0`), followed by a complete description of
 each setting: syntax, default value, and effect. Behaviour that is not visible
 in `--help` (exit codes, defaults applied in code, side effects, edge cases)
 is documented from the source.
@@ -24,7 +24,7 @@ Companion documents: `README.md` (overview, storage model, security model),
 
 
 ```text
-datavault 0.1.0
+datavault 1.0.0
 Storage-first, deduplicating record index with on-demand CSV/XLSX exports.
 
 USAGE:
@@ -62,7 +62,7 @@ SUBCOMMANDS:
 |---|---|---|
 | `--vault <PATH>` | resolved as below | Vault directory. **Global**: accepted before or after the subcommand (`datavault --vault V scan …` and `datavault scan … --vault V` are equivalent). |
 | `-h`, `--help` | — | Print help and exit 0. `datavault help <command>` prints the same long help for a subcommand. |
-| `-V`, `--version` | — | Print `datavault 0.1.0` and exit 0. |
+| `-V`, `--version` | — | Print `datavault 1.0.0` and exit 0. |
 
 **Vault resolution** (when `--vault` is omitted), in order:
 
@@ -1089,7 +1089,7 @@ command (or a fresh `scan`) to continue the work.
 
 
 ```text
-datavault 0.1.0
+datavault 1.0.0
 Storage-first, deduplicating record index with on-demand CSV/XLSX exports.
 
 USAGE:
@@ -1119,6 +1119,7 @@ SUBCOMMANDS:
     search      Search recognised records or stream original source content
     stats       Report measured storage accounting
     verify      Verify database, archive blocks and source references
+```
 
 
 #### Settings
@@ -1128,7 +1129,7 @@ SUBCOMMANDS:
 | `[COMMAND]` (positional) | *(none)* | When given, prints the long help of that subcommand (equivalent to `datavault <COMMAND> --help`). With no argument, prints the top-level help (equivalent to `datavault --help`). Unknown command names exit 2. |
 
 Additionally, every command accepts `-h`/`--help` (exit 0) and the top level
-accepts `-V`/`--version` (prints `datavault 0.1.0`, exit 0).
+accepts `-V`/`--version` (prints `datavault 1.0.0`, exit 0).
 
 ---
 
