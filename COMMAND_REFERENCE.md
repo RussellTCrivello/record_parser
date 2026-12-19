@@ -79,6 +79,7 @@ SUBCOMMANDS:
 | `DATAVAULT_HOME` | Default vault path (see above). Overridden by `--vault`. |
 | `DATAVAULT_TRACE` | If set to **any** value (including empty), scans emit stage-trace lines to stderr at pipeline boundaries: discovery counts, `pipeline_start` (attempt, pending files, worker count, queue capacity), `pipeline_stats` (submitted/received/discarded/handed-to-worker/left-in-queue/never-submitted counters), retry attempts, cancellation aborts, and finalisation counts. Intended for diagnosing a scan that stops progressing. |
 | `DATAVAULT_CHUNK_BYTES` | Intra-file analysis chunk size in bytes (default `33554432`, i.e. 32 MiB; read when `ScanConfig` is built, so `scan`, `import`, and `resume` all inherit it). A file larger than this is analysed in parallel across line-aligned byte ranges using all cores; set to `0` to force the serial single-threaded pass. Results are identical to serial apart from row arrival order (record ids). |
+| `DV_TIMING` | If set to **any** value, a scan prints one `[timing]` line to stderr at the end breaking wall time into phase totals: `analyze`, `read`, `insert` (`upsert`/`record`/`commit`), `progress`, `ranges`, and `archive`. Development diagnostic for locating ingest bottlenecks; no effect when unset. |
 | `HOME` / `USERPROFILE` | Home directory used to form the default vault path. |
 
 ### Vault creation rule

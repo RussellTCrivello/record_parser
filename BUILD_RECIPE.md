@@ -16,11 +16,13 @@ ls /tmp/rustenv/rust/lib/librustc_driver-*.so   # required by rustc
 ## 2. Vendored crates (codeload.github.com; 69 registry crates in Cargo.lock)
 
 ```bash
-# script: /tmp/vendor.py  (run: python3 /tmp/vendor.py; expect "ALL VENDORED: 69")
+# script: ./vendor_offline.py (repo root; run: python3 vendor_offline.py
+#   -> expect "ALL VENDORED: 69" writing /tmp/vendor/<name>-<version>/)
 # per-crate: EXPLICIT repo/ref map in the script (crates.io API is blocked, so the
 # crate->GitHub-repo mapping is maintained by hand: codeload tarball -> strip
 # single top dir -> drop workspace-only lints -> .cargo-checksum.json with the
-# Cargo.lock package sha256)
+# Cargo.lock package sha256); falls back to repo search + git history walk for
+# untagged releases (e.g. once_cell, heck, zip)
 mkdir -p /tmp/cargohome
 cat > /tmp/cargohome/config.toml <<'EOF'
 [source.crates-io]

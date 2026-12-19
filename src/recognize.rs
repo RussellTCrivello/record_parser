@@ -990,6 +990,7 @@ impl Registry {
         store_secrets: bool,
         max_display_bytes: usize,
     ) -> Analysis {
+        let _tm = crate::util::timing::timer(&crate::util::timing::ANALYZE);
         let tok = tokenize(raw, &self.patterns);
         let n = tok.tokens.len();
         let mut basic: Vec<Vec<Candidate>> = Vec::new();
