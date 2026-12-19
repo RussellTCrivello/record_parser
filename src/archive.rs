@@ -13,12 +13,19 @@ use crate::util::*;
 
 pub const BLOCK_SIZE: usize = 64 * 1024;
 
+/// Read buffer for hashing / byte-compare / compression. 256 KiB halves
+/// the read-syscall count vs 64 KiB on NVMe without bloating per-worker
+/// memory (256 KiB * 32 workers = 8 MiB).
+pub const IO_BUF_SIZE: usize = 256 * 1024;
+
 pub fn hash_file(path: &Path) -> Result<[u8; 32]> {
-    let mut reader = BufReader::with_capacity(BLOCK_SIZE, File::open(path)?);
+    // Direct reads (no BufReader layer) with a large buffer: hashing is
+    // a pure streaming pass and BufReader only adds a copy.
+    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; BLOCK_SIZE];
+    let mut buf = vec![0u8; IO_BUF_SIZE];
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -36,10 +43,10 @@ fn files_equal(a: &Path, b: &Path) -> Result<bool> {
     if file_size(a) != file_size(b) {
         return Ok(false);
     }
-    let mut fa = BufReader::with_capacity(BLOCK_SIZE, File::open(a)?);
-    let mut fb = BufReader::with_capacity(BLOCK_SIZE, File::open(b)?);
-    let mut ba = vec![0u8; BLOCK_SIZE];
-    let mut bb = vec![0u8; BLOCK_SIZE];
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut ba = vec![0u8; IO_BUF_SIZE];
+    let mut bb = vec![0u8; IO_BUF_SIZE];
     loop {
         let na = fa.read(&mut ba)?;
         let nb = fb.read(&mut bb)?;
@@ -136,7 +143,7 @@ fn prepare_blocks(root: &Path, fp: &[u8; 32], path: &Path, level: u32) -> Result
 
 fn prepare_blocks_inner(temp_path: &Path, path: &Path, level: u32) -> Result<Vec<BlockMeta>> {
     let mut out = File::create(temp_path)?;
-    let mut input = BufReader::with_capacity(BLOCK_SIZE, File::open(path)?);
+    let mut input = BufReader::with_capacity(IO_BUF_SIZE, File::open(path)?);
     let mut raw = vec![0u8; BLOCK_SIZE];
     let mut blocks: Vec<BlockMeta> = Vec::new();
     let mut raw_offset: i64 = 0;
@@ -343,74 +350,6 @@ fn insert_content_row(
     Ok(conn.last_insert_rowid())
 }
 
-/// Store a file's content once. Returns (content_id, created_new).
-/// Single-connection variant used where the caller already provides
-/// exclusion (maintenance commands); the scan pipeline uses
-/// `put_content_parallel`, which keeps the shared connection lock free
-/// during all file IO.
-pub fn put_content(
-    conn: &Connection,
-    root: &Path,
-    path: &Path,
-    mode: Mode,
-    compression_level: u32,
-    keep_source_path: bool,
-) -> Result<(i64, bool)> {
-    let fp = hash_file(path)?;
-    let size = file_size(path) as i64;
-    let candidates = fetch_candidates(conn, &fp)?;
-    for cand in &candidates {
-        if equals_candidate(root, cand, path)? {
-            // A reference-mode object may already have the fingerprint but no
-            // payload. Archive/hybrid ingestion must add the payload now.
-            if mode.stores_payload() && cand.blocks.is_empty() {
-                let prepared = prepare_blocks(root, &fp, path, compression_level)?;
-                if let Err(e) = install_payload(conn, cand.id, &prepared) {
-                    prepared.discard();
-                    return Err(e);
-                }
-            }
-            conn.execute(
-                "UPDATE content_objects SET ref_count = ref_count + 1 WHERE id = ?1",
-                params![cand.id],
-            )?;
-            return Ok((cand.id, false));
-        }
-    }
-    let prepared = if mode.stores_payload() {
-        Some(prepare_blocks(root, &fp, path, compression_level)?)
-    } else {
-        None
-    };
-    if let Some(p) = &prepared {
-        p.install()?;
-    }
-    let reference_path = if keep_source_path {
-        path.to_string_lossy().into_owned()
-    } else {
-        String::new()
-    };
-    let id = insert_content_row(
-        conn,
-        &fp,
-        size,
-        if prepared.is_some() { 1 } else { 0 },
-        &reference_path,
-    )?;
-    match &prepared {
-        Some(p) => {
-            insert_block_rows(conn, id, &p.blocks)?;
-            finalize_block_stats(conn, id, p.total_comp, p.blocks.len() as i64)?;
-        }
-        None => {
-            conn.execute(
-                "UPDATE content_objects SET verified = 1 WHERE id = ?1",
-                params![id],
-            )?;
-        }
-    }
-    Ok((id, true))
-}
 
 /// Parallel-scan variant of `put_content` for workers sharing one connection
 /// behind a mutex. All file IO (hashing, candidate byte comparison, DEFLATE
@@ -431,6 +370,21 @@ pub fn put_content_parallel(
     keep_source_path: bool,
 ) -> Result<(i64, bool)> {
     let fp = hash_file(path)?;
+    put_content_parallel_with_fp(conn, root, path, fp, mode, compression_level, keep_source_path)
+}
+
+/// Same as `put_content_parallel` but reuses a fingerprint computed by the
+/// caller (change-detection hashing). The scan pipeline hashes each file
+/// once; re-hashing here would read every file twice.
+pub fn put_content_parallel_with_fp(
+    conn: &Arc<Mutex<Connection>>,
+    root: &Path,
+    path: &Path,
+    fp: [u8; 32],
+    mode: Mode,
+    compression_level: u32,
+    keep_source_path: bool,
+) -> Result<(i64, bool)> {
     let size = file_size(path) as i64;
     loop {
         let candidates = {

@@ -1,6 +1,7 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use rusqlite::{params, Connection};
 
 use crate::archive;
@@ -51,10 +52,15 @@ fn index_names(conn: &Connection) -> Result<Vec<String>> {
 /// opt-in because each additional measurement requires another copy/VACUUM.
 fn probe_index_cost(vault: &Vault, names: &[String], label: &str) -> Result<i64> {
     db::checkpoint(&vault.conn)?;
-    let src = vault.db_path();
-    let base_size = file_size(&src) as i64;
-    let probe: PathBuf = vault.root.join(format!(".index_probe_{}.db", label));
-    fs::copy(&src, &probe)?;
+    probe_index_cost_at(&vault.db_path(), &vault.root, names, label)
+}
+
+/// One scratch-copy measurement against an already-checkpointed database file.
+/// Each probe owns a unique temp file, so independent probes run in parallel.
+fn probe_index_cost_at(src: &Path, root: &Path, names: &[String], label: &str) -> Result<i64> {
+    let base_size = file_size(src) as i64;
+    let probe: PathBuf = root.join(format!(".index_probe_{}.db", label));
+    fs::copy(src, &probe)?;
     let result = (|| -> Result<i64> {
         let conn = Connection::open(&probe)?;
         conn.execute_batch("PRAGMA journal_mode=DELETE;")?;
@@ -84,12 +90,21 @@ fn measured_total_index_cost(vault: &Vault) -> Result<i64> {
 
 fn measured_index_costs(vault: &Vault) -> Result<Vec<(String, i64)>> {
     let names = index_names(&vault.conn)?;
-    let mut costs = Vec::new();
-    for name in names {
-        let cost = probe_index_cost(vault, std::slice::from_ref(&name), &name)?;
-        costs.push((name, cost));
+    if names.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(costs)
+    // One checkpoint, then every per-index probe is an independent
+    // copy+DROP+VACUUM on its own scratch file — run them across cores.
+    db::checkpoint(&vault.conn)?;
+    let src = vault.db_path();
+    let root = vault.root.clone();
+    names
+        .par_iter()
+        .map(|name| {
+            let cost = probe_index_cost_at(&src, &root, std::slice::from_ref(name), name)?;
+            Ok((name.clone(), cost))
+        })
+        .collect()
 }
 
 pub fn compute(vault: &Vault, breakdown: bool) -> Result<StorageReport> {

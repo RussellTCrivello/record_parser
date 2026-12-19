@@ -117,7 +117,6 @@ pub struct Patterns {
     pub port_colon: Regex,
     pub ipv4: Regex,
     pub ipv6_literal: Regex,
-    pub ident: Regex,
     pub phone: Regex,
     pub digits: Regex,
     pub iso_ts: Regex,
@@ -128,8 +127,6 @@ pub struct Patterns {
     pub slack: Regex,
     pub google: Regex,
     pub hash_prefix: Regex,
-    pub hex: Regex,
-    pub opaque: Regex,
     pub kv_label: Regex,
 }
 
@@ -151,7 +148,6 @@ impl Patterns {
             port_colon: Regex::new(r":\d{1,5}(?:\D|$)")?,
             ipv4: Regex::new(r"^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$")?,
             ipv6_literal: Regex::new(r"^\[?([0-9A-Fa-f:.]+)\]?(?::(\d{1,5}))?$")?,
-            ident: Regex::new(r"^[A-Za-z0-9._\-+]{2,64}$")?,
             phone: Regex::new(r"^\+?[0-9][0-9\-\s().]{6,24}$")?,
             digits: Regex::new(r"^\d{1,19}$")?,
             iso_ts: Regex::new(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}.*)?$")?,
@@ -162,8 +158,6 @@ impl Patterns {
             slack: Regex::new(r"^xox[baprs]-[A-Za-z0-9-]{10,}$")?,
             google: Regex::new(r"^AIza[0-9A-Za-z_-]{35}$")?,
             hash_prefix: Regex::new(r"^\$(?:2[aby]|argon2|[156])\$")?,
-            hex: Regex::new(r"^[0-9a-fA-F]+$")?,
-            opaque: Regex::new(r"^[A-Za-z0-9+/=_-]+$")?,
             kv_label: Regex::new(r"(?:^|[|;,\s])([A-Za-z_][A-Za-z0-9_.\-]*)\s*=\s*")?,
         })
     }
@@ -259,27 +253,36 @@ fn protected_mask(raw: &str, p: &Patterns) -> Vec<bool> {
         }
         i += 1;
     }
-    for m in p.bracket.find_iter(raw) {
-        for k in m.start()..m.end() {
-            mask[k] = true;
-        }
-    }
-    // Unicode automata are more expensive; ASCII records use the ASCII set.
-    let url_res: [&Regex; 2] = if raw.is_ascii() {
-        [&p.url_scheme, &p.url_bare]
-    } else {
-        [&p.url_scheme_unicode, &p.url_bare_unicode]
-    };
-    for re in url_res {
-        for m in re.find_iter(raw) {
+    // Fast paths: skip regex automata whose trigger bytes are absent.
+    // Brackets need '['; IPv6 spans need ':'; URLs need '.' (host) or
+    // ':'/'/' (scheme/path). Most lines lack some of these.
+    if raw.contains('[') {
+        for m in p.bracket.find_iter(raw) {
             for k in m.start()..m.end() {
                 mask[k] = true;
             }
         }
     }
-    for m in p.ipv6_span.find_iter(raw) {
-        for k in m.start()..m.end() {
-            mask[k] = true;
+    if raw.contains('.') || raw.contains('/') || raw.contains(':') {
+        // Unicode automata are more expensive; ASCII records use the ASCII set.
+        let url_res: [&Regex; 2] = if raw.is_ascii() {
+            [&p.url_scheme, &p.url_bare]
+        } else {
+            [&p.url_scheme_unicode, &p.url_bare_unicode]
+        };
+        for re in url_res {
+            for m in re.find_iter(raw) {
+                for k in m.start()..m.end() {
+                    mask[k] = true;
+                }
+            }
+        }
+    }
+    if raw.contains(':') {
+        for m in p.ipv6_span.find_iter(raw) {
+            for k in m.start()..m.end() {
+                mask[k] = true;
+            }
         }
     }
     mask
@@ -586,9 +589,24 @@ pub fn tokenize(raw: &str, p: &Patterns) -> Tokenization {
         };
     }
 
-    // delimiter detection
+    // delimiter detection (fast path: skip kinds whose byte is absent)
     let mut stats: Vec<(Delim, f64, Vec<(usize, usize)>)> = Vec::new();
     for kind in Delim::all() {
+        let present = match kind {
+            Delim::Pipe => raw.contains('|'),
+            Delim::Semi => raw.contains(';'),
+            Delim::Tab => raw.contains('\t'),
+            Delim::Comma => raw.contains(','),
+            Delim::MultiSpace => raw.contains("  "),
+            Delim::Colon => raw.contains(':'),
+            Delim::Equals => raw.contains('='),
+            Delim::Slash => raw.contains('/'),
+            Delim::Backslash => raw.contains('\\'),
+            Delim::Space => raw.contains(' '),
+        };
+        if !present {
+            continue;
+        }
         let pos = positions(kind, raw, &mask);
         if !pos.is_empty() {
             stats.push((kind, kind.weight(), pos));
@@ -693,6 +711,23 @@ pub fn tokenize(raw: &str, p: &Patterns) -> Tokenization {
 }
 
 fn entropy(s: &str) -> f64 {
+    // ASCII fast path with a stack array (no HashMap allocation per
+    // token); Unicode falls back to the map.
+    if s.is_ascii() {
+        let mut counts = [0u32; 128];
+        for &b in s.as_bytes() {
+            counts[b as usize] += 1;
+        }
+        let n = s.len() as f64;
+        if n == 0.0 {
+            return 0.0;
+        }
+        return -counts
+            .iter()
+            .filter(|&&k| k > 0)
+            .map(|&k| { let p = k as f64 / n; p * p.log2() })
+            .sum::<f64>();
+    }
     let mut counts = std::collections::HashMap::new();
     for c in s.chars() {
         *counts.entry(c).or_insert(0u32) += 1;
@@ -714,9 +749,9 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
         } else if l == "email" || l == "mail" {
             if p.email.is_match(v) { out.push(cand(Cat::Email, 960, "explicit_label")); }
         } else if l == "port" {
-            if p.digits.is_match(v) { out.push(cand(Cat::Port, 950, "explicit_label")); }
+            if is_digits_fast(v, p) { out.push(cand(Cat::Port, 950, "explicit_label")); }
         } else if ID_LABELS.contains(&l.as_str()) {
-            if p.digits.is_match(v) { out.push(cand(Cat::NumericalId, 900, "explicit_label")); }
+            if is_digits_fast(v, p) { out.push(cand(Cat::NumericalId, 900, "explicit_label")); }
         } else if l == "api_key" || l == "apikey" || l == "key" {
             out.push(cand(Cat::ApiKey, 900, "explicit_label"));
         } else if l.contains("token") || l == "bearer" {
@@ -732,28 +767,39 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
         }
     }
 
-    if let Some(m) = p.ipv4.captures(v) {
-        if valid_ipv4(m.get(1).map(|x| x.as_str()).unwrap_or("")) {
-            out.push(cand(Cat::Ipv4, 990, "ipv4_literal"));
+    // Fast paths: each regex is gated on bytes/prefixes it requires, so
+    // most tokens skip most automata. Results are identical (a regex
+    // cannot match when its required trigger is absent).
+    if v.contains('.') && v.as_bytes().first().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+        if let Some(m) = p.ipv4.captures(v) {
+            if valid_ipv4(m.get(1).map(|x| x.as_str()).unwrap_or("")) {
+                out.push(cand(Cat::Ipv4, 990, "ipv4_literal"));
+            }
         }
     }
-    if let Some(m) = p.ipv6_literal.captures(v) {
-        let addr = m.get(1).map(|x| x.as_str()).unwrap_or("");
-        if addr.matches(':').count() >= 2 && valid_ipv6(addr) {
-            let mut c = cand(Cat::Ipv6, 990, "ipv6_literal");
-            c.alternatives.push((Cat::Port, 20));
-            out.push(c);
+    if v.contains(':') {
+        if let Some(m) = p.ipv6_literal.captures(v) {
+            let addr = m.get(1).map(|x| x.as_str()).unwrap_or("");
+            if addr.matches(':').count() >= 2 && valid_ipv6(addr) {
+                let mut c = cand(Cat::Ipv6, 990, "ipv6_literal");
+                c.alternatives.push((Cat::Port, 20));
+                out.push(c);
+            }
         }
     }
-    if p.email.is_match(v) {
+    if v.contains('@') && p.email.is_match(v) {
         let mut c = cand(Cat::Email, 980, "email_regex");
         c.alternatives.push((Cat::Username, 350));
         out.push(c);
     }
-    let domain_match = if v.is_ascii() {
-        p.domain.is_match(v)
+    let domain_match = if v.contains('.') {
+        if v.is_ascii() {
+            p.domain.is_match(v)
+        } else {
+            p.domain_unicode.is_match(v)
+        }
     } else {
-        p.domain_unicode.is_match(v)
+        false
     };
     if domain_match {
         let mut c = cand(Cat::Domain, 900, "domain_regex");
@@ -770,12 +816,12 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
             let _ = host;
         }
     }
-    if p.iso_ts.is_match(v) {
+    if v.len() >= 10 && v.contains('-') && p.iso_ts.is_match(v) {
         let mut c = cand(Cat::Timestamp, 900, "iso8601");
         c.alternatives.push((Cat::Metadata, 200));
         out.push(c);
     }
-    if p.digits.is_match(v) {
+    if is_digits_fast(v, p) {
         let n: i64 = v.parse().unwrap_or(i64::MAX);
         let mut id = cand(Cat::NumericalId, 520, "numeric_shape");
         let mut alts = vec![(Cat::AccountId, 220)];
@@ -794,35 +840,41 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
         id.alternatives = alts;
         out.push(id);
     }
-    if p.hex.is_match(v) && [32, 40, 64, 128].contains(&v.len()) {
+    if [32, 40, 64, 128].contains(&v.len()) && is_hex_fast(v) {
         let mut c = cand(Cat::PasswordHash, 900, "hex_digest");
         c.alternatives.push((Cat::Token, 250));
         out.push(c);
     }
-    if p.hash_prefix.is_match(v) {
+    if v.starts_with('$') && p.hash_prefix.is_match(v) {
         out.push(cand(Cat::PasswordHash, 950, "hash_prefix"));
     }
-    if p.jwt.is_match(v) || p.gh.is_match(v) || p.slack.is_match(v) {
+    let token_sig = (v.starts_with("eyJ") && p.jwt.is_match(v))
+        || (v.starts_with("gh") && p.gh.is_match(v))
+        || (v.starts_with("xox") && p.slack.is_match(v));
+    if token_sig {
         let mut c = cand(Cat::AccessToken, 930, "token_signature");
         c.alternatives = vec![(Cat::PasswordHash, 100), (Cat::Password, 50)];
         out.push(c);
     }
-    if p.aws.is_match(v) || p.sk.is_match(v) || p.google.is_match(v) {
+    let key_sig = (v.starts_with("AKIA") && p.aws.is_match(v))
+        || (v.starts_with("sk-") && p.sk.is_match(v))
+        || (v.starts_with("AIza") && p.google.is_match(v));
+    if key_sig {
         let mut c = cand(Cat::ApiKey, 900, "key_signature");
         c.alternatives = vec![(Cat::PasswordHash, 100)];
         out.push(c);
     }
-    if v.len() >= 24 && p.opaque.is_match(v) && entropy(v) >= 3.3 {
+    if v.len() >= 24 && is_opaque_fast(v) && entropy(v) >= 3.3 {
         let mut c = cand(Cat::Token, 450, "entropy_shape");
         c.alternatives = vec![(Cat::PasswordHash, 300), (Cat::Password, 250)];
         out.push(c);
     }
-    if p.phone.is_match(v) && v.chars().any(|c| "-+ ().".contains(c)) {
+    if v.len() >= 7 && v.as_bytes().first().map(|b| b.is_ascii_digit() || *b == b'+').unwrap_or(false) && p.phone.is_match(v) && v.chars().any(|c| "-+ ().".contains(c)) {
         let mut c = cand(Cat::Phone, 850, "phone_shape");
         c.alternatives.push((Cat::NumericalId, 250));
         out.push(c);
     }
-    if p.ident.is_match(v) && !p.digits.is_match(v) {
+    if is_ident_fast(v) && !is_digits_fast(v, p) {
         let conf = match lab.as_deref() {
             Some("user") | Some("username") | Some("login") | Some("account") => 920,
             _ => 500,
@@ -836,6 +888,33 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
     }
     out.sort_by(|a, b| b.confidence.cmp(&a.confidence));
     out
+}
+
+/// ASCII fast paths equivalent to the anchored regexes (same language
+/// for ASCII input; non-ASCII digits fall back to the regex so Unicode
+/// `\d` semantics are preserved).
+fn is_digits_fast(v: &str, p: &Patterns) -> bool {
+    if v.is_ascii() {
+        !v.is_empty() && v.len() <= 19 && v.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        p.digits.is_match(v)
+    }
+}
+
+fn is_hex_fast(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_opaque_fast(v: &str) -> bool {
+    !v.is_empty()
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+}
+
+fn is_ident_fast(v: &str) -> bool {
+    (2..=64).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
 }
 
 fn valid_ipv4(s: &str) -> bool {
@@ -942,15 +1021,15 @@ impl Registry {
             let mut merged = basic[i].clone();
             let best = best_basic[i];
 
-            if ID_LABELS.contains(&label.as_str()) && self.patterns.digits.is_match(value) {
+            if ID_LABELS.contains(&label.as_str()) && is_digits_fast(value, &self.patterns) {
                 merged.push(cand(Cat::NumericalId, 900, "explicit_label"));
             }
-            if label == "port" || (adjacent_host && self.patterns.digits.is_match(value) && value.parse::<i64>().unwrap_or(0) <= 65535) {
-                if self.patterns.digits.is_match(value) {
+            if label == "port" || (adjacent_host && is_digits_fast(value, &self.patterns) && value.parse::<i64>().unwrap_or(0) <= 65535) {
+                if is_digits_fast(value, &self.patterns) {
                     merged.push(cand(Cat::Port, 880, "context_host_port"));
                 }
             }
-            if adjacent_host && self.patterns.digits.is_match(value) && value.parse::<i64>().unwrap_or(0) > 65535 {
+            if adjacent_host && is_digits_fast(value, &self.patterns) && value.parse::<i64>().unwrap_or(0) > 65535 {
                 merged.push(cand(Cat::NumericalId, 700, "context_range"));
             }
             if PASSWORD_LABELS.contains(&label.as_str()) && !value.is_empty() {

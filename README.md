@@ -47,6 +47,102 @@ cargo build --release
 
 Supplied Windows logs (not retained in this repository) reported a successful release compilation and CLI help output; that result has not been re-validated here. An offline Windows build from vendored dependencies is currently unverified: the vendor set used for offline Linux builds contains resolution-only stubs for `windows-sys`, `windows-link`, and `hermit-abi`, which must be replaced with the real crates, together with a Windows std toolchain, before a genuine offline Windows build can be produced. Full runtime smoke testing on Windows remains pending. Before production use there, replace the documented non-`/dev/urandom` random fallback with an OS CSPRNG.
 
+## Usage
+
+Every command takes `--vault <PATH>` (or the `DATAVAULT_HOME` environment
+variable) naming the vault directory; it is created on first use. Without
+either, the vault lives at `<home>/.datavault`. The examples below assume
+`datavault` is on `PATH` — in a source checkout it is
+`./target/release/datavault`.
+
+### End-to-end workflow
+
+```sh
+# 1. Index a corpus. Originals are never modified.
+datavault scan /data/corpus --mode reference --extensions txt,log,csv
+
+# 2. Watch or steer a running scan from another terminal.
+datavault jobs --watch 10
+datavault control --job 3 --pause       # then --resume or --cancel
+
+# 3. Recover from interruption (crash, reboot, kill -9): safe at any point.
+datavault resume
+
+# 4. Search the metadata index (works without touching source files).
+datavault search --type email --limit 100
+datavault search --classification PASSWORD --json --limit 500
+
+# 4b. Search original file contents (scan with --keep-source-paths first;
+#     default hmac-keyed paths cannot be opened for content search).
+datavault scan /data/corpus --keep-source-paths
+datavault search --pattern "password=" --literal -i -n --context 1
+
+# 5. Export on demand (never a permanent copy).
+datavault export --format csv  --output organized.csv
+datavault export --format xlsx --output organized.xlsx \
+    --columns url,email,password --redact
+
+# 6. Verify integrity (exit 3 if problems are found).
+datavault verify --integrity
+
+# 7. Measured storage accounting.
+datavault stats --storage-breakdown
+
+# 8. Snapshot and restore. Restore is DESTRUCTIVE: it replaces the vault
+#    at --vault with the contents of the backup directory.
+datavault backup  /mnt/backups/datavault-2026-12-19
+datavault --vault "$HOME/.datavault" restore /mnt/backups/datavault-2026-12-19
+```
+
+Long-running corpora: scans are interruption-safe and resumable (see
+*Incremental processing and recovery*), `-j 0` (the default) uses every
+core, `--rate-limit` caps ingest, `--queue-capacity` applies backpressure,
+and `--quiet` silences progress. Every command accepts `--help` for its
+full flag list.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success — also `--help`, `--version`, and a user-cancelled scan. |
+| `1` | Runtime failure: vault/SQLite/IO errors, invalid content-search regex. |
+| `2` | Usage error, unknown flag/value, or a scan/search matching nothing. |
+| `3` | `verify` completed but found integrity problems. |
+
+Per-file scan errors are isolated: they are recorded and listed in the
+summary, and the scan still exits 0. The full table and edge cases are in
+[COMMAND_REFERENCE.md](COMMAND_REFERENCE.md).
+
+## Commands
+
+All 18 subcommands of `datavault` (`datavault <command> --help` prints the
+complete flag list and defaults for each):
+
+| Command | Purpose |
+|---|---|
+| `scan` | Discover files, recognise records, build the compact index |
+| `import` | Scan an explicit list of files |
+| `resume` | Continue interrupted / pending scan jobs |
+| `jobs` | List running and completed jobs with live metrics (`--watch N`) |
+| `control` | Pause, resume, or cancel a running job (`--job ID`) |
+| `search` | Metadata search, or ripgrep-style original-content search (`--pattern`) |
+| `export` | On-demand CSV/XLSX export (filters, `--columns`, `--redact`, `--prune`) |
+| `verify` | Verify database, archive blocks, and source references (`--integrity`) |
+| `stats` | Measured storage accounting (`--storage-breakdown`, `--json`, `--persist`) |
+| `dedup` | Recompute file/record/normalised duplicate groups |
+| `index` | Rebuild duplicate groups and SQLite query statistics |
+| `classify` | Re-run recognition on already-indexed records |
+| `compress` | Migrate reference-mode sources into compressed archival storage |
+| `optimize` | WAL checkpoint, ANALYZE, optional `--vacuum` / `--compact` |
+| `config` | Show or change vault configuration (`--list`, `--get`, `--set KEY=VALUE`) |
+| `backup` | Snapshot the vault to a directory |
+| `restore` | Restore a vault snapshot (destructive to the target vault) |
+| `help` | Print help for a subcommand |
+
+[COMMAND_REFERENCE.md](COMMAND_REFERENCE.md) reproduces every command's
+`--help` output verbatim and documents every setting, default, behaviour,
+and exit code.
+
 ## PowerShell quick start
 
 ```powershell
@@ -96,6 +192,61 @@ Ingestion uses a bounded producer/worker pipeline rather than an unbounded fan-o
 `scan`, `import`, and `resume` write a throttled progress line to stderr showing files completed, byte percentage, records, bytes, throughput, and current file. Updates occur per insert batch, so progress advances within large files. `--quiet` disables progress and summaries.
 
 Recognition patterns are compiled once per scan, with an ASCII fast path and Unicode patterns for non-ASCII records. Content search uses a Rayon pool across files (`--threads`) and reuses recognition results on displayed lines instead of tokenizing them twice.
+
+## Performance
+
+datavault is built to use the hardware it runs on:
+
+- **Release profile** — `opt-level = 3`, Fat LTO, and a single codegen unit so
+  cross-crate inlining (hashing, regex, DEFLATE) lands in one pipeline. Build
+  with `RUSTFLAGS="-C target-cpu=native"` to pick up your CPU's crypto/AVX2/
+  AVX-512 instructions (e.g. SHA extensions on recent Intel/AMD).
+- **Parallel discovery** — directory traversal walks breadth-first in rayon
+  batches with `read_dir` sorted at each level (stable, deterministic queue),
+  skipping hidden/system entries in parallel.
+- **Parallel change detection** — file hashing runs in 512-file rayon batches
+  through a thread-local SHA-256 context (no per-file allocator traffic).
+- **Parallel analysis** — record classification processes complete lines
+  (1 MB chunks per file) with ASCII fast paths that avoid regex entirely for
+  common shapes (identifiers, hex blobs, opaque keys).
+- **SQLite pragmas** — WAL + `synchronous=NORMAL` + a RAM-scaled page cache
+  (1/8 of physical memory) so scans are not fsync-bound and hot reads stay
+  cached.
+- **Queueing** — a shared work-stealing queue with retry-aware admission lets
+  `--rate-limit` backpressure the whole pipeline without dropping work.
+- **Storage writes** — archive mode hashes, compresses, and writes blocks
+  outside the connection lock (`put_content_parallel`), so workers never hold
+  SQLite during file IO.
+- **Search** — metadata search decrypts field dictionaries in chunks and issues
+  one grouped query per chunk; content search fans out across rayon workers
+  with context and redaction applied only to printed lines.
+- **Verify** — integrity checks hash chunks and DEFLATE streams in parallel.
+- **Export** — row/cell rendering and sheet XML generation run across cores;
+  output order is preserved byte-for-byte.
+- **Stats** — `stats --storage-breakdown` runs its per-index scratch-copy
+  probes in parallel (each probe owns a unique temp file).
+
+### Benchmark
+
+2-vCPU sandbox, 2,550 files / ~47 MB text corpus, warm page cache, default
+flags; baseline is the unmodified tree at the same commit:
+
+| Path | Before | After | Δ |
+|---|---|---|---|
+| Fresh scan (reference mode) | 52.7 s | 40.9 s | −22% |
+| Fresh scan (keep-source-paths) | 61.6 s | 37.5 s | −39% |
+| Fresh scan (archive mode) | 63.0 s | 41.6 s | −34% |
+| Incremental rescan (no changes) | 0.31 s | 0.21 s | −32% |
+| Metadata search (5,000-row window) | 0.45 s | 0.07 s | 6.1× |
+| Content search | 1.05 s | 0.57 s | −45% |
+| Verify (archive, 701,770 records) | 4.21 s | 2.70 s | −36% |
+| Export (100,000 rows) | 0.90 s | 0.75 s | −18% |
+
+Outputs are identical between builds (record counts, export contents, verify
+PASS). Record *ids* can differ between runs because parallel workers insert in
+completion order — that nondeterminism predates these changes. The table is a
+2-core floor: the parallel paths (discovery, hashing, analysis, verify,
+export, per-index stats probes) scale out with core count.
 
 ## Storage model
 

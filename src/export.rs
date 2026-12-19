@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use rayon::prelude::*;
 use zip::write::FileOptions;
 use zip::ZipWriter;
 
@@ -191,8 +192,10 @@ pub fn run_export(vault: &Vault, o: &ExportOptions) -> Result<ExportSummary> {
     let rows = search::query_records(&vault.conn, &vault.key, &o.filters)?;
     let columns = if o.columns.is_empty() { dynamic_columns(&rows) } else { normalize_columns(&o.columns, &rows) };
     let header: Vec<String> = columns.clone();
+    // Cell rendering is pure CPU: build rows in parallel (rayon collect
+    // preserves input order, so the exported file is byte-identical).
     let body: Vec<Vec<String>> = rows
-        .iter()
+        .par_iter()
         .map(|r| columns.iter().map(|c| cell_for(r, c, o.redact)).collect())
         .collect();
     let path = output_path(vault, o)?;
@@ -346,12 +349,19 @@ fn write_xlsx(
         ("xl/_rels/workbook.xml.rels".into(), wb_rels),
         ("xl/styles.xml".into(), STYLES.into()),
     ];
-    for (i, chunk) in chunks.iter().enumerate() {
-        parts.push((
-            format!("xl/worksheets/sheet{}.xml", i + 1),
-            sheet_xml(header, chunk, rtl),
-        ));
-    }
+    // Sheet XML strings are built in parallel (order-preserving collect),
+    // then zipped sequentially by the writer.
+    let sheet_parts: Vec<(String, String)> = chunks
+        .par_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            (
+                format!("xl/worksheets/sheet{}.xml", i + 1),
+                sheet_xml(header, chunk, rtl),
+            )
+        })
+        .collect();
+    parts.extend(sheet_parts);
     for (name, data) in &parts {
         let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         zip.start_file(name.as_str(), options)?;

@@ -760,3 +760,40 @@ root help and takes an optional subcommand name).
 - Release process: PR from arena/59d58ca1-record-parser to main,
   merge commit, tag `v1.0.0` on the merge commit, GitHub Release with
   Linux x86_64 binary asset. Suite re-verified pre-commit: 30/30.
+
+### Update 2026-12-19 (performance session): toolchain rebuilt, perf pass verified
+
+- Toolchain recipe re-validated end to end (sandbox has no rustc; apt broken;
+  static.rust-lang.org / crates.io blocked): `pip download rustc-bin==1.100.1
+  rustc-bin-driver==1.100.1 rustc-bin-llvm==1.100.1 --no-deps` → extract to
+  `/tmp/rustenv` (layout `rust/bin/{cargo,rustc,rustdoc}` + `rust/lib/
+  librustc_driver-*.so`), `chmod +x rust/bin/*`, then per shell:
+  `export PATH=/tmp/rustenv/rust/bin:$PATH CARGO_HOME=/tmp/cargohome`
+  `RUSTFLAGS="-C linker=cc -C link-self-contained=no -C link-arg=-fuse-ld=bfd"`.
+  `/tmp/cargohome/config.toml` maps crates-io → `directory = "/tmp/vendor"`
+  (71 crates vendored from GitHub tarballs; `/tmp/vendor.py` is the fetcher —
+  EXPLICIT repo map, by-date fallback iterating branches for backport lines
+  like allocator-api2 `rust_1.89_patch_for_0.2`, every `.cargo-checksum.json`
+  carries `"package": <lock sha256>`).
+- Cargo.lock: **walkdir + same-file removed by hand** (custom BFS walk in
+  walk.rs replaced walkdir; manifest dep dropped too). Hand-edit is the
+  intended state — cargo never rewrote the lock this session (still v3).
+  If cargo ever rewrites it (v4/stub graph), `git checkout -- Cargo.lock`
+  before committing and re-apply the walkdir/same-file/edge prune by hand.
+- Warning-free: `cargo check --offline` 0 warnings (removed dead `is_hidden`,
+  superseded `put_content`, and the `ident`/`hex`/`opaque` regex fields —
+  ASCII fast paths are behavior-identical for those classes).
+- `cargo test --offline`: **30/30** (19 unit + 2 migration + 9 regression),
+  0 warnings. Bug found & fixed during suite: query_records needed_ids used
+  tuple index 7 (norm_fp) instead of 6 (field_data) — export lost all field
+  values; pinned by export tests.
+- Perf work (see README "Performance"): rayon discovery/hashing/analysis,
+  put_content_parallel for migrate, parallel verify, chunked+grouped metadata
+  search decrypt, rayon content search, parallel export rendering, WAL/NORMAL
+  pragmas + RAM-scaled cache, thread-local SHA-256, line/regex fast paths,
+  LTO release profile, parallel stats index probes. Benchmarked vs unmodified
+  worktree at same commit: fresh scan −22..−39%, content search −45%, verify
+  −36%, metadata search window 6.1×, exports byte-identical content.
+- Known remaining: GPU unused; `Arc<Mutex<Connection>>` main-path
+  serialization kept (storage model intact); stats probes IO-bound on slow
+  disks (parallel helps on NVMe).

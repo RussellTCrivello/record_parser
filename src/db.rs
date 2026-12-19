@@ -55,15 +55,27 @@ impl Vault {
 }
 
 pub fn pragmas(conn: &Connection) -> Result<()> {
+    // Sized for high-end hardware: the page cache scales with RAM
+    // (64 MiB..1 GiB) instead of a fixed 16 MiB, mmap lets the OS page
+    // cache serve database pages without read syscalls, and a larger
+    // WAL autocheckpoint avoids checkpoint stalls mid-scan. WAL +
+    // synchronous=NORMAL keep crash safety (scans are resumable).
+    let cache_kib = sqlite_cache_kib();
     conn.execute_batch(
         "PRAGMA page_size=4096;
          PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
          PRAGMA foreign_keys=ON;
          PRAGMA temp_store=MEMORY;
-         PRAGMA busy_timeout=10000;
-         PRAGMA cache_size=-16000;",
+         PRAGMA busy_timeout=10000;",
     )?;
+    conn.execute_batch(&format!(
+        "PRAGMA cache_size={};
+         PRAGMA mmap_size=268435456;
+         PRAGMA journal_size_limit=67108864;
+         PRAGMA wal_autocheckpoint=10000;",
+        cache_kib
+    ))?;
     Ok(())
 }
 
