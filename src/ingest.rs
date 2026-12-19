@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
@@ -36,6 +36,10 @@ pub struct ScanConfig {
     /// Aggregate throughput cap in records/second across all workers.
     /// 0 = unlimited (full speed).
     pub rate_limit_per_sec: usize,
+    /// Intra-file parallel analysis: files larger than this many bytes are
+    /// analysed across rayon workers in line-aligned byte ranges.
+    /// 0 disables the feature (fully serial per-file analysis).
+    pub chunk_bytes: u64,
 }
 
 impl Default for ScanConfig {
@@ -62,8 +66,20 @@ impl Default for ScanConfig {
             shutdown_timeout_ms: 5000,
             max_memory_mb: 0,
             rate_limit_per_sec: 0,
+            chunk_bytes: env_chunk_bytes(),
         }
     }
+}
+
+/// Bytes per intra-file analysis chunk (files larger than this are split
+/// across workers). Override with DATAVAULT_CHUNK_BYTES; 0 disables.
+const DEFAULT_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+
+fn env_chunk_bytes() -> u64 {
+    std::env::var("DATAVAULT_CHUNK_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_CHUNK_BYTES)
 }
 
 /// Bounded memoization for the two dictionary lookups every record needs
@@ -589,6 +605,57 @@ fn process_file(
     )?;
     drop(guard);
 
+    let cid = if cfg.mode.stores_payload() { Some(content_id) } else { None };
+    // Large files analyse in parallel: line-aligned byte ranges across the
+    // rayon pool (see chunked_line_pass). Everything else keeps the serial
+    // per-file path. Both produce identical records -- line numbers, byte
+    // offsets, analysis, format/warning totals -- and identical progress
+    // accounting; only the insertion order within one large file follows
+    // completion order (the same run-to-run nondeterminism the pipeline
+    // already has across files).
+    let (total, line_no, formats, warnings) = if cfg.chunk_bytes > 0 && file_size(path) > cfg.chunk_bytes {
+        chunked_line_pass(
+            conn, path, key, registry, cfg, source_id, cid, job_id, progress, control, cache, rate,
+        )?
+    } else {
+        serial_line_pass(
+            conn, path, key, registry, cfg, source_id, cid, job_id, progress, control, cache, rate,
+        )?
+    };
+
+    let snap = progress_lock(progress).finish_file(path);
+    emit_progress(snap, conn, job_id);
+
+    {
+        let guard = lock(conn);
+        guard.execute(
+            "UPDATE source_files SET line_count = ?2, status = 0 WHERE id = ?1",
+            params![source_id, line_no],
+        )?;
+    }
+    Ok(FileStat { records: total, new_content: created, formats, warnings })
+}
+
+/// Result of one file's line pass: (records, line_count, formats, warnings).
+type LinePass = (usize, i64, HashMap<&'static str, usize>, HashMap<String, usize>);
+
+/// Serial per-file line pass: the original single-threaded loop, unchanged
+/// in behaviour. Returns (records, line_count, formats, warnings).
+#[allow(clippy::too_many_arguments)]
+fn serial_line_pass(
+    conn: &Arc<Mutex<Connection>>,
+    path: &Path,
+    key: &[u8],
+    registry: &Registry,
+    cfg: &ScanConfig,
+    source_id: i64,
+    cid: Option<i64>,
+    job_id: i64,
+    progress: &Arc<Mutex<Progress>>,
+    control: &crate::pipeline::ControlState,
+    cache: &DictCache,
+    rate: Option<&RateLimiter>,
+) -> Result<LinePass> {
     let mut reader = BufReader::with_capacity(cfg.buffer_kb.max(1) * 1024, File::open(path)?);
     let mut buf = Vec::new();
     let mut offset: i64 = 0;
@@ -598,7 +665,6 @@ fn process_file(
     let mut formats: HashMap<&'static str, usize> = HashMap::new();
     let mut warnings: HashMap<String, usize> = HashMap::new();
     let mut progress_offset: i64 = 0;
-    let cid = if cfg.mode.stores_payload() { Some(content_id) } else { None };
 
     loop {
         buf.clear();
@@ -673,17 +739,284 @@ fn process_file(
         let snap = progress_lock(progress).add_records(0, (offset - progress_offset) as u64);
         emit_progress(snap, conn, job_id);
     }
-    let snap = progress_lock(progress).finish_file(path);
-    emit_progress(snap, conn, job_id);
+    Ok((total, line_no, formats, warnings))
+}
 
-    {
-        let guard = lock(conn);
-        guard.execute(
-            "UPDATE source_files SET line_count = ?2, status = 0 WHERE id = ?1",
-            params![source_id, line_no],
-        )?;
+/// Message from an analysis chunk worker to the insert stream. Batches flow
+/// in arrival order (the same cross-file nondeterminism the pipeline already
+/// has); line numbers are final because each chunk's first line is known
+/// from the discovery pass.
+enum ChunkMsg {
+    Batch(Vec<Draft>, u64),
+    Done(HashMap<&'static str, usize>, HashMap<String, usize>, u64),
+    Failed(String),
+}
+
+/// Line-aligned byte ranges for intra-file parallel analysis. Each range is
+/// `(start, end, first_line, expected_lines)`; boundaries sit immediately
+/// after a newline so no line ever spans two chunks, and the line numbers
+/// reproduce the serial pass exactly (every read_until call counts, empty
+/// lines included; an unterminated final line counts once).
+fn find_chunk_ranges(path: &Path, target: u64) -> Result<(Vec<(u64, u64, i64, i64)>, i64)> {
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut ranges: Vec<(u64, u64, i64, i64)> = Vec::new();
+    let mut chunk_start: u64 = 0;
+    let mut chunk_first_line: i64 = 1;
+    let mut lf_in_chunk: i64 = 0;
+    let mut pos: u64 = 0;
+    let mut last_byte: u8 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        last_byte = buf[n - 1];
+        let mut from = 0usize;
+        while let Some(rel) = buf[..n][from..].iter().position(|&b| b == b'\n') {
+            let idx = from + rel;
+            let after = pos + idx as u64 + 1;
+            lf_in_chunk += 1;
+            if after - chunk_start >= target {
+                ranges.push((chunk_start, after, chunk_first_line, lf_in_chunk));
+                chunk_start = after;
+                chunk_first_line += lf_in_chunk;
+                lf_in_chunk = 0;
+            }
+            from = idx + 1;
+        }
+        pos += n as u64;
     }
-    Ok(FileStat { records: total, new_content: created, formats, warnings })
+    if chunk_start < pos {
+        let mut lines = lf_in_chunk;
+        if last_byte != b'\n' {
+            lines += 1;
+        }
+        ranges.push((chunk_start, pos, chunk_first_line, lines));
+    }
+    if ranges.is_empty() {
+        ranges.push((0, pos, 1, 0));
+    }
+    let total_lines = ranges.last().map(|r| r.2 + r.3 - 1).unwrap_or(0).max(0);
+    Ok((ranges, total_lines))
+}
+
+/// Analyse one byte range of a file. Runs on a rayon worker; sends batches
+/// and a final Done to the assembler. Mirrors the serial line loop exactly
+/// (trim, UTF-8, empty-line skip, oversized gate, analysis, format/warning
+/// counts) -- keep the two in sync.
+#[allow(clippy::too_many_arguments)]
+fn analyze_chunk(
+    path: &Path,
+    cfg: &ScanConfig,
+    registry: &Registry,
+    key: &[u8],
+    start: u64,
+    end: u64,
+    first_line: i64,
+    expected_lines: i64,
+    tx: &mpsc::SyncSender<ChunkMsg>,
+) -> Result<()> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::with_capacity(cfg.buffer_kb.max(1) * 1024, file);
+    // Bound the reader to this chunk's byte range: ranges are line-aligned,
+    // so no line ever spans two chunks.
+    let mut take = (&mut reader).take(end - start);
+    let mut buf = Vec::new();
+    let mut local_offset: i64 = 0;
+    let mut line_local: i64 = 0;
+    let mut batch: Vec<Draft> = Vec::with_capacity(cfg.batch_size);
+    let mut formats: HashMap<&'static str, usize> = HashMap::new();
+    let mut warnings: HashMap<String, usize> = HashMap::new();
+    let mut covered: u64 = 0;
+    loop {
+        buf.clear();
+        let n = take.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        line_local += 1;
+        let raw_len = buf.len() as i64;
+        while buf.last().map(|b| *b == b'\n' || *b == b'\r').unwrap_or(false) {
+            buf.pop();
+        }
+        let owned;
+        let line: &str = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(_) => {
+                owned = String::from_utf8_lossy(&buf).into_owned();
+                &owned
+            }
+        };
+        if line.trim().is_empty() {
+            local_offset += raw_len;
+            continue;
+        }
+        let analysis = if cfg.max_line_bytes > 0 && buf.len() > cfg.max_line_bytes {
+            crate::recognize::oversized_analysis(&line)
+        } else {
+            registry.analyze(&line, key, cfg.store_secrets)
+        };
+        *formats.entry(analysis.format).or_insert(0) += 1;
+        for warning in &analysis.warnings {
+            *warnings.entry(warning.clone()).or_insert(0) += 1;
+        }
+        batch.push(Draft {
+            line_no: first_line + line_local - 1,
+            byte_offset: start as i64 + local_offset,
+            length: line.len() as i64,
+            analysis,
+        });
+        if batch.len() >= cfg.batch_size {
+            let after = (local_offset + raw_len) as u64;
+            let delta = after - covered;
+            covered = after;
+            if tx.send(ChunkMsg::Batch(std::mem::take(&mut batch), delta)).is_err() {
+                return Ok(()); // assembler gone: shutting down
+            }
+        }
+        local_offset += raw_len;
+    }
+    if line_local != expected_lines {
+        let _ = tx.send(ChunkMsg::Failed(format!(
+            "chunk line-count mismatch: read {line_local}, expected {expected_lines}"
+        )));
+        return Ok(());
+    }
+    // Flush the remainder (mirrors the serial tail flush): every pushed
+    // draft must reach the assembler, not just full batch_size windows.
+    if !batch.is_empty() {
+        let delta = local_offset as u64 - covered;
+        covered = local_offset as u64;
+        if tx
+            .send(ChunkMsg::Batch(std::mem::take(&mut batch), delta))
+            .is_err()
+        {
+            return Ok(()); // assembler gone: shutting down
+        }
+    }
+    let trailing = (end - start) - covered;
+    if tx.send(ChunkMsg::Done(formats, warnings, trailing)).is_err() {
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// Drain chunk messages and insert batches as they arrive. Arrival order
+/// (not line order) decides insertion order within one large file; line
+/// numbers and byte offsets stay exact either way.
+#[allow(clippy::too_many_arguments)]
+fn insert_chunk_stream(
+    rx: mpsc::Receiver<ChunkMsg>,
+    conn: &Arc<Mutex<Connection>>,
+    source_id: i64,
+    cid: Option<i64>,
+    job_id: i64,
+    progress: &Arc<Mutex<Progress>>,
+    control: &crate::pipeline::ControlState,
+    cache: &DictCache,
+    rate: Option<&RateLimiter>,
+    chunk_count: usize,
+    total_lines: i64,
+) -> Result<LinePass> {
+    let mut total = 0usize;
+    let mut formats: HashMap<&'static str, usize> = HashMap::new();
+    let mut warnings: HashMap<String, usize> = HashMap::new();
+    let mut done_count = 0usize;
+    while done_count < chunk_count {
+        match rx.recv() {
+            Ok(ChunkMsg::Batch(batch, bytes)) => {
+                control.wait_if_paused()?;
+                let count = batch.len();
+                total += count;
+                if let Some(rl) = rate {
+                    rl.acquire(count as f64, control);
+                }
+                insert_batch(conn, source_id, cid, &batch, cache)?;
+                let snap = progress_lock(progress).add_records(count, bytes);
+                emit_progress(snap, conn, job_id);
+            }
+            Ok(ChunkMsg::Done(f, w, trailing)) => {
+                for (k, v) in f {
+                    *formats.entry(k).or_insert(0) += v;
+                }
+                for (k, v) in w {
+                    *warnings.entry(k).or_insert(0) += v;
+                }
+                if trailing > 0 {
+                    let snap = progress_lock(progress).add_records(0, trailing);
+                    emit_progress(snap, conn, job_id);
+                }
+                done_count += 1;
+            }
+            Ok(ChunkMsg::Failed(msg)) => {
+                return Err(io_err(&format!("intra-file chunk failed: {msg}")));
+            }
+            Err(_) => {
+                return Err(io_err("intra-file chunk worker exited unexpectedly"));
+            }
+        }
+    }
+    Ok((total, total_lines, formats, warnings))
+}
+
+/// Parallel analysis for one large file: the file is split into
+/// line-aligned byte ranges, each analysed on a rayon worker, and batches
+/// are inserted as they arrive through a bounded channel (backpressure keeps
+/// memory flat regardless of file size). Falls back to the serial pass when
+/// the file yields fewer than two ranges (no suitable newline boundary).
+#[allow(clippy::too_many_arguments)]
+fn chunked_line_pass(
+    conn: &Arc<Mutex<Connection>>,
+    path: &Path,
+    key: &[u8],
+    registry: &Registry,
+    cfg: &ScanConfig,
+    source_id: i64,
+    cid: Option<i64>,
+    job_id: i64,
+    progress: &Arc<Mutex<Progress>>,
+    control: &crate::pipeline::ControlState,
+    cache: &DictCache,
+    rate: Option<&RateLimiter>,
+) -> Result<LinePass> {
+    let (ranges, total_lines) = find_chunk_ranges(path, cfg.chunk_bytes)?;
+    if ranges.len() < 2 {
+        return serial_line_pass(
+            conn, path, key, registry, cfg, source_id, cid, job_id, progress, control, cache, rate,
+        );
+    }
+    let chunk_count = ranges.len();
+    let (tx, rx) = mpsc::sync_channel::<ChunkMsg>(8);
+    let mut assembled: Result<LinePass> = Err(io_err("chunk assembly did not run"));
+    rayon::scope(|s| {
+        for &(start, end, first_line, expected) in &ranges {
+            let tx = tx.clone();
+            s.spawn(move |_| {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    analyze_chunk(path, cfg, registry, key, start, end, first_line, expected, &tx)
+                }));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        let _ = tx.send(ChunkMsg::Failed(format!("intra-file chunk: {e}")));
+                    }
+                    Err(_) => {
+                        let _ = tx.send(ChunkMsg::Failed(
+                            "intra-file chunk worker panicked".to_string(),
+                        ));
+                    }
+                }
+            });
+        }
+        drop(tx);
+        assembled = insert_chunk_stream(
+            rx, conn, source_id, cid, job_id, progress, control, cache, rate, chunk_count,
+            total_lines,
+        );
+    });
+    assembled
 }
 
 #[derive(Default, Debug)]

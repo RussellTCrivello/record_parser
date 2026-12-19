@@ -216,6 +216,13 @@ datavault is built to use the hardware it runs on:
 - **Parallel analysis** — record classification processes complete lines
   (1 MB chunks per file) with ASCII fast paths that avoid regex entirely for
   common shapes (identifiers, hex blobs, opaque keys).
+- **Intra-file parallel analysis** — files larger than
+  `DATAVAULT_CHUNK_BYTES` (default 32 MiB) are split into line-aligned byte
+  ranges analysed on all cores concurrently, so one giant file saturates the
+  machine without splitting it by hand; results match the serial pass
+  exactly (line numbers, offsets, fields, classifications, line counts —
+  only record ids / row order may differ). `DATAVAULT_CHUNK_BYTES=0`
+  disables the split.
 - **SQLite pragmas** — WAL + `synchronous=NORMAL` + a RAM-scaled page cache
   (1/8 of physical memory) so scans are not fsync-bound and hot reads stay
   cached.
@@ -254,6 +261,13 @@ PASS). Record *ids* can differ between runs because parallel workers insert in
 completion order — that nondeterminism predates these changes. The table is a
 2-core floor: the parallel paths (discovery, hashing, analysis, verify,
 export, per-index stats probes) scale out with core count.
+
+Intra-file chunking on the same tree: one dense 512 MB single file
+(4,678,441 lines) scans in **254 s** with the default 32 MiB chunks vs
+**328 s** with `DATAVAULT_CHUNK_BYTES=0` (−23% on this 2-vCPU box; the gap
+widens with core count until the single-writer insert path saturates). Both
+vaults hold byte-identical rows modulo record id (SQL `EXCEPT` in both
+directions: 0 differing rows) and equal line counts.
 
 ## Storage model
 
