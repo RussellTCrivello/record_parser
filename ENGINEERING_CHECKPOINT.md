@@ -797,3 +797,46 @@ root help and takes an optional subcommand name).
 - Known remaining: GPU unused; `Arc<Mutex<Connection>>` main-path
   serialization kept (storage model intact); stats probes IO-bound on slow
   disks (parallel helps on NVMe).
+
+## Update 2026-12-19: intra-file parallel analysis (chunked pass)
+
+- **Feature:** `ScanConfig.chunk_bytes` (env `DATAVAULT_CHUNK_BYTES`, default
+  33554432, `0` disables) read inside `ScanConfig::default`, so
+  `build_scan_config`/resume/import inherit it with no CLI or help-text
+  change (19/19 embedded `--help` blocks stay byte-identical;
+  POWERSHELL_REFERENCE untouched). `process_file` branches:
+  `serial_line_pass` (the original loop, verbatim) vs `chunked_line_pass`
+  when `file_size > chunk_bytes`.
+- **Design:** `find_chunk_ranges` does one sequential pre-pass (4 MiB
+  buffer), splitting after an LF once `after - chunk_start >= target`, and
+  computes per-range `first_line`/`expected_lines` from LF counts so line
+  numbers reproduce serial `read_until` counting exactly (empty lines and an
+  unterminated final line included). Each range runs `analyze_chunk` on a
+  rayon worker (seek + `take(end-start)`, same trim/utf8-lossy/empty-skip/
+  oversized gate/analysis as serial); batches flow over `sync_channel(8)` to
+  a single assembler (`insert_chunk_stream`) in arrival order — the same
+  run-to-run nondeterminism cross-file insertion already has — with
+  `wait_if_paused`, rate limiting, and `insert_batch` reused unchanged.
+  Memory is bounded (8 in-flight batches + one per worker). Progress bytes
+  sum to the file size; `line_count` comes from the pre-pass.
+- **Bug caught by the parity test:** `analyze_chunk` initially never sent
+  the final partial batch (< `batch_size` drafts per chunk were dropped —
+  3,928 of 51,428 records on the test corpus). Fixed by flushing the
+  remainder before `Done`, mirroring the serial tail flush.
+- **Verification:** `cargo check --offline` 0 warnings; `cargo test
+  --offline` **31/31** (19 unit + 2 migration + 10 regression; new
+  `chunked_analysis_parity_with_serial` scans a 60k-line/3.6 MB mixed file
+  — text, binary junk, empties, CRLF, UTF-8, duplicates — with
+  `DATAVAULT_CHUNK_BYTES=65536` (~55 chunks) vs `0` and asserts exact
+  `line_count`, equal record counts, byte-identical sorted exports modulo
+  record_id, and verify PASS on both vaults).
+- **Benchmark (release, 2-vCPU sandbox):** single dense 512 MB file
+  (4,678,441 lines): serial (`=0`) 328 s vs chunked (32 MiB, 16 ranges)
+  254 s (−23%); SQL `EXCEPT` in both directions over
+  (line, offset, length, exact_fp, norm_fp, classification, confidence,
+  status): 0 differing rows; jobs `records_done` equal.
+- **Environment rebuild:** `/tmp` was wiped mid-task; toolchain restored via
+  pip wheels (rustc/cargo 1.100.1) and all **69** Cargo.lock registry crates
+  re-vendored from codeload (crates.io API blocked). The validated recipe —
+  wheels, unzip layout, `CARGO_HOME` source-replacement config, RUSTFLAGS,
+  and the offline cargo commands — is committed as `BUILD_RECIPE.md`.

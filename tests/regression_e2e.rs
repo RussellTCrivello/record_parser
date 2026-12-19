@@ -754,3 +754,150 @@ fn rate_limit_caps_throughput() {
     assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM record_index"), 4000);
     assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM processing_errors"), 0);
 }
+
+// ------------------------------------------------- intra-file chunked pass
+
+/// Intra-file chunked analysis (DATAVAULT_CHUNK_BYTES) must be
+/// observationally identical to the serial pass: exact line_count, equal
+/// record counts, byte-identical exports modulo record_id (whose value
+/// depends on arrival order of the chunks), and both vaults verify PASS.
+#[test]
+fn chunked_analysis_parity_with_serial() {
+    let tmp = TempDir::new("chunkparity");
+    let corpus = tmp.sub("corpus");
+
+    // One ~3.6 MB file, exactly 60,000 lines: text records, binary-ish
+    // junk, empty lines, CRLF, UTF-8, and exact duplicates (same content
+    // at two line numbers). Every line ends with \n so counts are exact.
+    let mut big = String::new();
+    for i in 0..60_000u32 {
+        match i % 7 {
+            0 => big.push_str(&format!(
+                "INFO user=u{i} email=u{i}@example.com host=host{i}\n"
+            )),
+            1 => big.push_str(&format!(
+                "\u{1}BINARY\u{1} blob={} seq={}\n",
+                i % 997,
+                i
+            )),
+            2 => big.push('\n'),
+            3 => big.push_str(&format!(
+                "CRLF record id={} value=\"quoted, text\"\r\n",
+                i
+            )),
+            4 => big.push_str(&format!("UTF8 héllo wörld {i} — ✓\n")),
+            5 => {
+                let j = i - 5;
+                big.push_str(&format!(
+                    "INFO user=u{j} email=u{j}@example.com host=host{j}\n"
+                ));
+            }
+            _ => big.push_str(&format!("garbage line {i} ##$%^&*\n")),
+        }
+    }
+    assert_eq!(big.lines().count(), 60_000, "corpus sanity");
+    fs::write(corpus.join("big.log"), &big).unwrap();
+
+    let scan = |vault: &Path, logdir: &Path, chunk: &str| {
+        let out_f = fs::File::create(logdir.join("scan.out")).unwrap();
+        let err_f = fs::File::create(logdir.join("scan.err")).unwrap();
+        let mut child = Command::new(bin())
+            .arg("--vault")
+            .arg(vault)
+            .arg("scan")
+            .arg(&corpus)
+            .env("DATAVAULT_CHUNK_BYTES", chunk)
+            .stdout(Stdio::from(out_f.try_clone().unwrap()))
+            .stderr(Stdio::from(err_f.try_clone().unwrap()))
+            .spawn()
+            .expect("spawn parity scan");
+        let status = wait_exit(&mut child, Duration::from_secs(300), "parity scan");
+        assert!(status.success(), "scan (chunk={chunk}) exited {status}");
+    };
+
+    let vault_c = tmp.path().join("vault_chunked");
+    let vault_s = tmp.path().join("vault_serial");
+    scan(&vault_c, &tmp.sub("logs_c"), "65536"); // ~55 chunks
+    scan(&vault_s, &tmp.sub("logs_s"), "0"); // serial (disabled)
+
+    // exact line counts on both sides, equal record counts
+    let conn_c = db(&vault_c);
+    let conn_s = db(&vault_s);
+    for conn in [&conn_c, &conn_s] {
+        assert_eq!(
+            count_where(conn, "SELECT COALESCE(SUM(line_count), 0) FROM source_files"),
+            60_000,
+            "line_count must equal the exact number of lines"
+        );
+    }
+    let rec_c = count_where(&conn_c, "SELECT COUNT(*) FROM record_index");
+    let rec_s = count_where(&conn_s, "SELECT COUNT(*) FROM record_index");
+    assert!(rec_c > 0, "no records ingested");
+    assert_eq!(rec_c, rec_s, "record counts differ");
+    assert_eq!(
+        job_row(&conn_c, latest_job(&conn_c)).records_done,
+        job_row(&conn_s, latest_job(&conn_s)).records_done,
+        "job records_done differs"
+    );
+    drop(conn_c);
+    drop(conn_s);
+
+    // byte-identical exports after dropping record_id (insertion order)
+    let export_sorted = |vault: &Path, csv: &Path| -> Vec<String> {
+        let out = Command::new(bin())
+            .arg("--vault")
+            .arg(vault)
+            .arg("export")
+            .arg("--format")
+            .arg("csv")
+            .arg("--limit")
+            .arg("10000000")
+            .arg("--output")
+            .arg(csv)
+            .output()
+            .expect("export");
+        assert!(
+            out.status.success(),
+            "export failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body = fs::read_to_string(csv).unwrap();
+        let body = body.trim_start_matches('\u{feff}');
+        let mut rows: Vec<String> = body
+            .lines()
+            .skip(1) // header
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                l.split_once(',')
+                    .map(|(_, rest)| rest.to_string())
+                    .unwrap_or_else(|| l.to_string())
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let rows_c = export_sorted(&vault_c, &tmp.path().join("chunked.csv"));
+    let rows_s = export_sorted(&vault_s, &tmp.path().join("serial.csv"));
+    assert!(!rows_c.is_empty(), "no exported rows");
+    assert_eq!(rows_c.len(), rows_s.len(), "export row counts differ");
+    assert_eq!(rows_c, rows_s, "exports differ beyond record_id");
+
+    // both vaults verify PASS
+    for vault in [&vault_c, &vault_s] {
+        let out = Command::new(bin())
+            .arg("--vault")
+            .arg(vault)
+            .arg("verify")
+            .output()
+            .expect("verify");
+        let txt = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && txt.contains("PASS"),
+            "verify failed: {txt}"
+        );
+    }
+}

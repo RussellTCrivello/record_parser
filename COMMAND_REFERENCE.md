@@ -78,6 +78,7 @@ SUBCOMMANDS:
 |---|---|
 | `DATAVAULT_HOME` | Default vault path (see above). Overridden by `--vault`. |
 | `DATAVAULT_TRACE` | If set to **any** value (including empty), scans emit stage-trace lines to stderr at pipeline boundaries: discovery counts, `pipeline_start` (attempt, pending files, worker count, queue capacity), `pipeline_stats` (submitted/received/discarded/handed-to-worker/left-in-queue/never-submitted counters), retry attempts, cancellation aborts, and finalisation counts. Intended for diagnosing a scan that stops progressing. |
+| `DATAVAULT_CHUNK_BYTES` | Intra-file analysis chunk size in bytes (default `33554432`, i.e. 32 MiB; read when `ScanConfig` is built, so `scan`, `import`, and `resume` all inherit it). A file larger than this is analysed in parallel across line-aligned byte ranges using all cores; set to `0` to force the serial single-threaded pass. Results are identical to serial apart from row arrival order (record ids). |
 | `HOME` / `USERPROFILE` | Home directory used to form the default vault path. |
 
 ### Vault creation rule
@@ -341,6 +342,15 @@ OPTIONS:
   indexed (`status = 0`) source row is skipped (`skipped_unchanged`) unless
   `--force`. Partially indexed files (interrupted mid-file) are always
   reprocessed from scratch (their partial records are deleted first).
+- **Intra-file parallel analysis:** a file larger than
+  `DATAVAULT_CHUNK_BYTES` (default 32 MiB) is split into line-aligned byte
+  ranges and analysed on all cores at once — a single giant file no longer
+  needs manual pre-splitting, and originals are never modified. Line numbers,
+  byte offsets, field values, classifications, warnings, progress byte
+  totals, and the final line count are identical to the serial pass; only
+  row arrival order (hence record ids) may differ, the same nondeterminism
+  the pipeline already has across files. Set `DATAVAULT_CHUNK_BYTES=0` to
+  disable the split and always run serially.
 - Per-file failures are isolated: recorded in `processing_errors`, counted in
   the summary's `errors (N, isolated):` list (first 10 shown), and the scan
   continues; exit code stays 0 if at least one file was seen.
