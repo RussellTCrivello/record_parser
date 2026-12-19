@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use rayon::prelude::*;
+use rusqlite::Connection;
+
 use crate::archive;
 use crate::db::{self, Vault};
 use crate::util::*;
@@ -33,29 +36,60 @@ pub fn run(vault: &Vault) -> Result<VerifyReport> {
             .collect::<std::result::Result<_, _>>()?;
         rows
     };
-    let mut checked = 0;
-    let mut failed = 0;
-    let mut missing_archive = 0;
-    let mut missing_refs = 0;
-    for (id, blocks, fp_hex, ref_path) in objects {
-        if !ref_path.is_empty() && !ref_path.starts_with("hmac:") && !Path::new(&ref_path).exists() {
-            missing_refs += 1;
-        }
-        if blocks > 0 {
-            let h = fp_hex.to_ascii_lowercase();
-            let path = vault.root.join("archive").join(&h[..2.min(h.len())]).join(format!("{}.blk", h));
-            if !path.exists() {
-                missing_archive += 1;
-                failed += 1;
-                continue;
+    // Content-object verification in parallel: each chunk reads through
+    // its own connection (rusqlite connections are not Sync) while file
+    // IO, DEFLATE decoding, and SHA-256 scale across cores. The counters
+    // are order-independent sums, so results match the old serial loop.
+    let root = vault.root.clone();
+    let db_path = vault.db_path();
+    const VERIFY_CHUNK: usize = 32;
+    let per_chunk: Vec<Result<(usize, usize, usize, usize)>> = objects
+        .par_chunks(VERIFY_CHUNK)
+        .map(|chunk| {
+            let conn = Connection::open(&db_path)?;
+            let mut checked = 0usize;
+            let mut failed = 0usize;
+            let mut missing_archive = 0usize;
+            let mut missing_refs = 0usize;
+            for (id, blocks, fp_hex, ref_path) in chunk {
+                if !ref_path.is_empty()
+                    && !ref_path.starts_with("hmac:")
+                    && !Path::new(ref_path).exists()
+                {
+                    missing_refs += 1;
+                }
+                if *blocks > 0 {
+                    let h = fp_hex.to_ascii_lowercase();
+                    let path = root
+                        .join("archive")
+                        .join(&h[..2.min(h.len())])
+                        .join(format!("{}.blk", h));
+                    if !path.exists() {
+                        missing_archive += 1;
+                        failed += 1;
+                        continue;
+                    }
+                    match archive::verify_content(&conn, &root, *id) {
+                        Ok(true) => checked += 1,
+                        _ => failed += 1,
+                    }
+                } else {
+                    checked += 1;
+                }
             }
-            match archive::verify_content(&vault.conn, &vault.root, id) {
-                Ok(true) => checked += 1,
-                _ => failed += 1,
-            }
-        } else {
-            checked += 1;
-        }
+            Ok((checked, failed, missing_archive, missing_refs))
+        })
+        .collect();
+    let mut checked = 0usize;
+    let mut failed = 0usize;
+    let mut missing_archive = 0usize;
+    let mut missing_refs = 0usize;
+    for chunk_result in per_chunk {
+        let (c, f, ma, mr) = chunk_result?;
+        checked += c;
+        failed += f;
+        missing_archive += ma;
+        missing_refs += mr;
     }
 
     let sources: Vec<(String, i64)> = {
@@ -82,30 +116,37 @@ pub fn run(vault: &Vault) -> Result<VerifyReport> {
             .collect::<std::result::Result<_, _>>()?;
         rows
     };
-    let mut encrypted_checked = 0;
-    let mut encrypted_failed = 0;
-    for (value_hash, nonce, ciphertext, tag) in encrypted {
-        let valid = match (nonce, ciphertext, tag) {
-            (Some(nonce), Some(ciphertext), Some(tag)) if tag.len() == 32 => {
-                let mut tag32 = [0u8; 32];
-                tag32.copy_from_slice(&tag);
-                match decrypt(&vault.key, &nonce, &ciphertext, &tag32) {
-                    Some(plain) => {
-                        let normalized = String::from_utf8_lossy(&plain).trim().to_string();
-                        let expected = hmac_sha256(&vault.key, normalized.as_bytes());
-                        expected[..16] == value_hash[..]
+    // Encrypted-field verification in parallel: HMAC + SHA-256 keystream
+    // decryption is pure CPU with no connection access, so it scales
+    // directly across cores. Counters are order-independent sums.
+    let key: &Vec<u8> = &vault.key;
+    let (encrypted_checked, encrypted_failed) = encrypted
+        .par_iter()
+        .map(|(value_hash, nonce, ciphertext, tag)| {
+            match (nonce, ciphertext, tag) {
+                (Some(nonce), Some(ciphertext), Some(tag)) if tag.len() == 32 => {
+                    let mut tag32 = [0u8; 32];
+                    tag32.copy_from_slice(tag);
+                    match decrypt(key, nonce, ciphertext, &tag32) {
+                        Some(plain) => {
+                            let normalized = String::from_utf8_lossy(&plain).trim().to_string();
+                            let expected = hmac_sha256(key, normalized.as_bytes());
+                            expected[..16] == value_hash[..]
+                        }
+                        None => false,
                     }
-                    None => false,
                 }
+                _ => false,
             }
-            _ => false,
-        };
-        if valid {
-            encrypted_checked += 1;
-        } else {
-            encrypted_failed += 1;
-        }
-    }
+        })
+        .fold(|| (0usize, 0usize), |(c, f), valid| {
+            if valid {
+                (c + 1, f)
+            } else {
+                (c, f + 1)
+            }
+        })
+        .reduce(|| (0usize, 0usize), |(c1, f1), (c2, f2)| (c1 + c2, f1 + f2));
 
     let dictionary_ids: HashSet<i64> = {
         let mut stmt = vault.conn.prepare("SELECT id FROM field_dictionary")?;

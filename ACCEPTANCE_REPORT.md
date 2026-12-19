@@ -164,3 +164,28 @@ defect found in this engagement remains unfixed. **Recommendation:** the branch
 is ready to be proposed as a pull request when you authorize it; the precise
 blockers to *full* verification are listed above and none is a code defect in
 this branch. No PR has been opened (awaiting your authorization).
+
+## Addendum — 2026-12-19 performance optimization verification
+
+Optimization pass (parallel discovery/hashing/analysis/verify/export/search,
+SQLite WAL+cache pragmas, buffer/queue tuning, LTO profile, ASCII fast paths)
+verified on branch `arena/d92b3c80-record-parser`:
+
+- `cargo check --offline`: 0 errors, **0 warnings** (walkdir dependency and
+  dead code removed; lock hand-pruned, still v3).
+- `cargo test --offline`: **30/30 passed** (19 unit + 2 migration e2e +
+  9 regression e2e), 0 failed, 0 ignored.
+- Behavioral parity vs unmodified baseline build (same commit, default flags,
+  2,550-file/47 MB corpus): record counts equal (701,770 archive / 701,771
+  reference rows), full export content byte-identical modulo record ids
+  (ids differ because parallel insertion order is nondeterministic —
+  pre-existing), metadata search over all 244,209 email records identical,
+  content search output identical, `verify` PASS both, `stats` identical
+  modulo size-probe measurement noise.
+- Benchmark (2 vCPU): fresh scan −22% (reference) / −39% (keep-source-paths)
+  / −34% (archive); incremental rescan −32%; content search −45%; verify
+  −36%; metadata search window 6.1×; export −18%. Table in README
+  "Performance".
+- Regression e2e now has 9 tests (3 added since this report's original
+  27-test total: cancel_during_early_phases, pause_resume_cancel_then_
+  recovery_scan, rate_limit_caps_throughput remain green).

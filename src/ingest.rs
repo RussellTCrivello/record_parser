@@ -540,10 +540,14 @@ fn process_file(
     // only short SQL phases take it. Workers therefore overlap whole-file
     // IO instead of serializing on it (previously the entire put_content,
     // including DEFLATE of the payload, ran under the global lock).
-    let (content_id, created) = archive::put_content_parallel(
+    // The fingerprint is the one run_scan already computed for change
+    // detection: passing it in avoids reading and hashing every changed
+    // file a second time.
+    let (content_id, created) = archive::put_content_parallel_with_fp(
         conn,
         vault_root,
         path,
+        fp,
         cfg.mode,
         cfg.compression_level,
         !cfg.no_source_paths,
@@ -607,7 +611,17 @@ fn process_file(
         while buf.last().map(|b| *b == b'\n' || *b == b'\r').unwrap_or(false) {
             buf.pop();
         }
-        let line = read_lossy(&buf);
+        // Borrow valid UTF-8 directly instead of allocating a String per
+        // line (read_lossy always copied); only invalid UTF-8 pays the
+        // lossy conversion, with identical content either way.
+        let owned;
+        let line: &str = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(_) => {
+                owned = String::from_utf8_lossy(&buf).into_owned();
+                &owned
+            }
+        };
         if line.trim().is_empty() {
             offset += raw_len;
             continue;
@@ -830,49 +844,79 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
     }
 
     // Incremental: skip files whose content fingerprint is unchanged.
-    // The database lock is taken only briefly per file: holding it across
-    // the whole hashing loop would block control refreshes (which need the
-    // same connection mutex) and stall pause/cancel observation.
+    // Hashing runs in parallel batches across cores (the dominant cost of
+    // change detection on large trees); the database lock is taken only
+    // briefly per file for lookups and error rows, and control is polled
+    // between batches so pause/cancel observe the same states as before.
+    // `changed` keeps discovery order, so downstream accounting matches
+    // the old serial loop exactly.
+    use rayon::prelude::*;
+    // Hoisted out of the closure: capturing `&vault` would require
+    // `Vault: Sync` (it holds a rusqlite Connection), but the closure
+    // only needs the key bytes, which are Sync.
+    let vault_key: &Vec<u8> = &vault.key;
     let mut changed: Vec<(PathBuf, [u8; 32])> = Vec::new();
     let mut skipped = 0usize;
     let mut cancelled_early = false;
-    for path in &files {
+    let hash_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.walk.threads)
+        .build()
+        .unwrap_or_else(|_| rayon::ThreadPoolBuilder::new().build().unwrap());
+    const HASH_BATCH: usize = 512;
+    let mut idx = 0usize;
+    while idx < files.len() {
         if control.wait_if_paused().is_err() {
             cancelled_early = true;
             break;
         }
-        let actual_path = path.to_string_lossy().into_owned();
-        let ps = stored_source_key(&actual_path, &vault.key, cfg.no_source_paths);
-        let fp = match archive::hash_file(path) {
-            Ok(f) => f,
-            Err(e) => {
+        let end = (idx + HASH_BATCH).min(files.len());
+        let batch: Vec<(PathBuf, String, std::result::Result<[u8; 32], String>)> =
+            hash_pool.install(|| {
+                files[idx..end]
+                    .par_iter()
+                    .map(|path| {
+                        let actual_path = path.to_string_lossy().into_owned();
+                        let ps =
+                            stored_source_key(&actual_path, vault_key, cfg.no_source_paths);
+                        let hashed = archive::hash_file(path)
+                            .map_err(|e| format!("hash: {}", e));
+                        (path.clone(), ps, hashed)
+                    })
+                    .collect()
+            });
+        for (path, ps, hashed) in batch {
+            let fp = match hashed {
+                Ok(f) => f,
+                Err(msg) => {
+                    let guard = lock(&shared);
+                    guard.execute(
+                        "INSERT INTO processing_errors(job_id, path, line_no, error_kind, created_at)
+                         VALUES (?1, ?2, NULL, ?3, ?4)",
+                        params![job_id, ps, msg, now()],
+                    )?;
+                    continue;
+                }
+            };
+            let existing: Option<(Vec<u8>, i64, i64)> = {
                 let guard = lock(&shared);
-                guard.execute(
-                    "INSERT INTO processing_errors(job_id, path, line_no, error_kind, created_at)
-                     VALUES (?1, ?2, NULL, ?3, ?4)",
-                    params![job_id, ps, format!("hash: {}", e), now()],
-                )?;
-                continue;
+                guard
+                    .query_row(
+                        "SELECT fingerprint, status, mode FROM source_files WHERE path = ?1",
+                        params![ps],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok()
+            };
+            let unchanged = existing.as_ref().map(|(old, status, mode)| {
+                old.as_slice() == fp.as_slice() && *status == 0 && *mode == cfg.mode.code()
+            }).unwrap_or(false);
+            if unchanged && !cfg.force {
+                skipped += 1;
+            } else {
+                changed.push((path, fp));
             }
-        };
-        let existing: Option<(Vec<u8>, i64, i64)> = {
-            let guard = lock(&shared);
-            guard
-                .query_row(
-                    "SELECT fingerprint, status, mode FROM source_files WHERE path = ?1",
-                    params![ps],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .ok()
-        };
-        let unchanged = existing.as_ref().map(|(old, status, mode)| {
-            old.as_slice() == fp.as_slice() && *status == 0 && *mode == cfg.mode.code()
-        }).unwrap_or(false);
-        if unchanged && !cfg.force {
-            skipped += 1;
-        } else {
-            changed.push((path.clone(), fp));
         }
+        idx = end;
     }
 
     trace_stage(&format!(
@@ -1121,17 +1165,47 @@ pub fn reclassify(vault: &crate::db::Vault, limit: usize, store_secrets: bool) -
         .collect::<std::result::Result<_, _>>()?;
         collected
     };
+    // Retrieve + recognize in parallel chunks (file IO and the regex
+    // analysis dominate reclassify cost); each chunk reads through its
+    // own connection, and updates are applied sequentially on the single
+    // vault connection in original row order, so the final state and
+    // count match the old serial loop exactly.
+    use rayon::prelude::*;
+    const RECLASSIFY_CHUNK: usize = 128;
+    let db_path = vault.db_path();
+    let root = vault.root.clone();
+    let key: &Vec<u8> = &vault.key;
+    let analyzed: Vec<Result<Vec<(i64, Analysis)>>> = rows
+        .par_chunks(RECLASSIFY_CHUNK)
+        .map(|chunk| {
+            let conn = Connection::open(&db_path)?;
+            let mut out = Vec::with_capacity(chunk.len());
+            for (rid, path, offset, length, _class, mode_code, content_id) in chunk {
+                let line = match archive::retrieve_line(
+                    &conn,
+                    &root,
+                    path,
+                    Mode::from_code(*mode_code),
+                    *content_id,
+                    *offset,
+                    *length,
+                ) {
+                    Ok(l) => l,
+                    Err(_) => continue,
+                };
+                let analysis =
+                    registry.analyze_with_limit(&line, key, store_secrets, max_display);
+                out.push((*rid, analysis));
+            }
+            Ok(out)
+        })
+        .collect();
     let mut count = 0;
-    for (rid, path, offset, length, _class, mode_code, content_id) in rows {
-        let line = match archive::retrieve_line(
-            &vault.conn, &vault.root, &path, Mode::from_code(mode_code), content_id, offset, length,
-        ) {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let analysis = registry.analyze_with_limit(&line, &vault.key, store_secrets, max_display);
-        update_packed_record(&vault.conn, rid, &analysis)?;
-        count += 1;
+    for chunk_result in analyzed {
+        for (rid, analysis) in chunk_result? {
+            update_packed_record(&vault.conn, rid, &analysis)?;
+            count += 1;
+        }
     }
     Ok(count)
 }
@@ -1148,22 +1222,48 @@ pub fn migrate_to_archive(vault: &crate::db::Vault, target: Mode, level: u32) ->
             .collect::<std::result::Result<_, _>>()?;
         rows
     };
+    // Parallel compression: hashing, candidate comparison and DEFLATE
+    // (the dominant cost) run across cores through put_content_parallel,
+    // which is race-safe for identical content converging on one payload.
+    // Each file's row updates run on the same shared connection right
+    // after its content is stored, so a failure leaves exactly the files
+    // processed before it migrated -- same as the old serial loop.
+    use rayon::prelude::*;
+    let shared = Arc::new(Mutex::new(Connection::open(vault.db_path())?));
+    db::pragmas(&lock(&shared))?;
+    let root = vault.root.clone();
+    let results: Vec<Result<bool>> = rows
+        .par_iter()
+        .map(|(id, path)| {
+            let p = Path::new(path);
+            if !p.exists() {
+                return Ok(false);
+            }
+            let (content_id, _) = archive::put_content_parallel(
+                &shared,
+                &root,
+                p,
+                target,
+                level,
+                !no_paths,
+            )?;
+            let guard = lock(&shared);
+            guard.execute(
+                "UPDATE source_files SET mode = ?2, content_id = ?3 WHERE id = ?1",
+                params![*id, target.code(), content_id],
+            )?;
+            guard.execute(
+                "UPDATE record_index SET content_id = ?2 WHERE source_id = ?1",
+                params![*id, content_id],
+            )?;
+            Ok(true)
+        })
+        .collect();
     let mut migrated = 0;
-    for (id, path) in rows {
-        let p = Path::new(&path);
-        if !p.exists() {
-            continue;
+    for r in results {
+        if r? {
+            migrated += 1;
         }
-        let (content_id, _) = archive::put_content(&vault.conn, &vault.root, p, target, level, !no_paths)?;
-        vault.conn.execute(
-            "UPDATE source_files SET mode = ?2, content_id = ?3 WHERE id = ?1",
-            params![id, target.code(), content_id],
-        )?;
-        vault.conn.execute(
-            "UPDATE record_index SET content_id = ?2 WHERE source_id = ?1",
-            params![id, content_id],
-        )?;
-        migrated += 1;
     }
     db::checkpoint(&vault.conn)?;
     Ok(migrated)

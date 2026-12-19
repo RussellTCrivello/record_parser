@@ -96,49 +96,82 @@ pub fn query_records(conn: &rusqlite::Connection, key: &[u8], f: &Filters) -> Re
     drop(rows);
     drop(stmt);
 
+    // Only dictionary rows referenced by the result set are needed.
+    // Loading (and decrypting) the entire field_dictionary on every query
+    // dominated metadata search on large vaults; the result set is bounded
+    // by LIMIT, so this is a few indexed point lookups instead.
+    let mut needed_ids: HashSet<i64> = HashSet::new();
+    for row in &base {
+        // row.6 is field_data (packed field entries); row.7 is norm_fp.
+        if let Some(entries) = unpack_fields(&row.6) {
+            for (_, dict_id, _, _) in entries {
+                needed_ids.insert(dict_id);
+            }
+        }
+    }
     let mut dictionary: HashMap<i64, (Cat, String)> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, category, display, nonce, ciphertext, tag FROM field_dictionary",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let code: i64 = row.get(1)?;
-            let display: Option<String> = row.get(2)?;
-            let nonce: Option<Vec<u8>> = row.get(3)?;
-            let ciphertext: Option<Vec<u8>> = row.get(4)?;
-            let tag: Option<Vec<u8>> = row.get(5)?;
-            // Sensitive values are retained exactly (encrypted at rest) and
-            // decrypted for display. Hash-only rows (legacy vaults, or
-            // --no-store-secrets scans) have nothing to decrypt and remain
-            // [REDACTED].
-            let value = match display {
-                Some(d) => d,
-                None => match (nonce, ciphertext, tag) {
-                    (Some(n), Some(ct), Some(t)) if t.len() == 32 => {
-                        let mut tag32 = [0u8; 32];
-                        tag32.copy_from_slice(&t);
-                        match crate::util::decrypt(key, &n, &ct, &tag32) {
-                            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                            None => "[REDACTED]".to_string(),
+    if !needed_ids.is_empty() {
+        let ids: Vec<i64> = needed_ids.into_iter().collect();
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, category, display, nonce, ciphertext, tag FROM field_dictionary
+                 WHERE id IN ({})",
+                placeholders
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let code: i64 = row.get(1)?;
+                let display: Option<String> = row.get(2)?;
+                let nonce: Option<Vec<u8>> = row.get(3)?;
+                let ciphertext: Option<Vec<u8>> = row.get(4)?;
+                let tag: Option<Vec<u8>> = row.get(5)?;
+                // Sensitive values are retained exactly (encrypted at rest) and
+                // decrypted for display. Hash-only rows (legacy vaults, or
+                // --no-store-secrets scans) have nothing to decrypt and remain
+                // [REDACTED].
+                let value = match display {
+                    Some(d) => d,
+                    None => match (nonce, ciphertext, tag) {
+                        (Some(n), Some(ct), Some(t)) if t.len() == 32 => {
+                            let mut tag32 = [0u8; 32];
+                            tag32.copy_from_slice(&t);
+                            match crate::util::decrypt(key, &n, &ct, &tag32) {
+                                Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                                None => "[REDACTED]".to_string(),
+                            }
                         }
-                    }
-                    _ => "[REDACTED]".to_string(),
-                },
-            };
-            dictionary.insert(id, (Cat::from_code(code as i32), value));
+                        _ => "[REDACTED]".to_string(),
+                    },
+                };
+                dictionary.insert(id, (Cat::from_code(code as i32), value));
+            }
         }
     }
 
+    // Duplicate detection is likewise restricted to the normalized
+    // fingerprints present in the result set. Counts still reflect the
+    // whole table (the IN clause selects every row with those
+    // fingerprints), so `duplicate_kind` matches the old full GROUP BY.
     let mut duplicate_norm: HashSet<Vec<u8>> = HashSet::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT norm_fp FROM record_index GROUP BY norm_fp HAVING COUNT(*) > 1",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            duplicate_norm.insert(row.get(0)?);
+        let mut selected: Vec<Vec<u8>> = base.iter().map(|row| row.7.clone()).collect();
+        selected.sort();
+        selected.dedup();
+        for chunk in selected.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT norm_fp FROM record_index WHERE norm_fp IN ({})
+                 GROUP BY norm_fp HAVING COUNT(*) > 1",
+                placeholders
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(row) = rows.next()? {
+                duplicate_norm.insert(row.get(0)?);
+            }
         }
     }
 
@@ -208,7 +241,8 @@ fn search_file(
         Ok(f) => f,
         Err(_) => return Ok(Vec::new()),
     };
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    // Larger sequential-read buffer: fewer read syscalls per file on NVMe.
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut buf = Vec::new();
     let mut line_no: i64 = 0;
     let mut lookahead: VecDeque<(i64, String)> = VecDeque::new();
@@ -236,14 +270,17 @@ fn search_file(
         };
         if re.is_match(&line) {
             let (redacted, classification) = redact_line(registry, key, &line);
+            // Context lines are printed verbatim (redact_line returns the
+            // input unchanged), so skip the full record analysis that used
+            // to run for every before/after line of every hit.
             let before = previous
                 .iter()
-                .map(|(n, text)| (*n, redact_line(registry, key, text).0))
+                .map(|(n, text)| (*n, text.clone()))
                 .collect();
             let after = lookahead
                 .iter()
                 .take(context)
-                .map(|(n, text)| (*n, redact_line(registry, key, text).0))
+                .map(|(n, text)| (*n, text.clone()))
                 .collect();
             hits.push(Hit {
                 path: path.to_string(),

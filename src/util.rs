@@ -35,7 +35,8 @@ impl Sha256 {
         Sha256 { state: H0, buf: [0u8; 64], buf_len: 0, total: 0 }
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
+    fn compress(&mut self, block: &[u8]) {
+        debug_assert_eq!(block.len(), 64);
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -88,10 +89,10 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
+        // Compress full blocks in place without copying them into a
+        // temporary [u8; 64] first (the old code copied every block).
         while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
+            self.compress(&data[..64]);
             data = &data[64..];
         }
         if !data.is_empty() {
@@ -107,12 +108,19 @@ impl Sha256 {
 
     pub fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total.wrapping_mul(8);
-        let mut pad = vec![0x80u8];
-        while (self.buf_len + pad.len()) % 64 != 56 {
-            pad.push(0);
+        // Padding without allocating a Vec: feed 0x80, zeros, then the
+        // 64-bit length, driving the same block machinery. `total` must
+        // not grow during padding, so feed via the internal path that
+        // does not update `total` (feed itself does not touch total;
+        // only update does).
+        self.feed(&[0x80u8]);
+        // Pad with zeros until the buffered length is 56 mod 64.
+        // buf_len is now in 1..=64; feed zeros in small steps.
+        while self.buf_len != 56 {
+            self.feed(&[0u8]);
         }
-        pad.extend_from_slice(&bit_len.to_be_bytes());
-        self.feed(&pad);
+        self.feed(&bit_len.to_be_bytes());
+        debug_assert_eq!(self.buf_len, 0);
         let mut out = [0u8; 32];
         for (i, word) in self.state.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
@@ -127,33 +135,44 @@ impl Sha256 {
     }
 }
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 pub fn hex(bytes: &[u8]) -> String {
+    // Lookup-table hex (the old format! per byte allocated a String per
+    // byte). Called per file (archive path) and per HMAC (source key).
     let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{:02x}", b));
+    for &b in bytes {
+        s.push(HEX_DIGITS[(b >> 4) as usize] as char);
+        s.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
     }
     s
 }
 
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k = if key.len() > 64 {
-        Sha256::hash(key).to_vec()
+    // Streaming HMAC without allocating Vecs for the padded key + data.
+    // This runs per field value (value_hash) and per source path, so
+    // allocation overhead dominated for short values.
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::hash(key);
+        key_block[..32].copy_from_slice(&hashed);
     } else {
-        key.to_vec()
-    };
-    k.resize(64, 0);
-    let mut inner = Vec::with_capacity(64 + data.len());
-    for b in &k {
-        inner.push(b ^ 0x36);
+        key_block[..key.len()].copy_from_slice(key);
     }
-    inner.extend_from_slice(data);
-    let ih = Sha256::hash(&inner);
-    let mut outer = Vec::with_capacity(96);
-    for b in &k {
-        outer.push(b ^ 0x5c);
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = key_block[i] ^ 0x36;
+        opad[i] = key_block[i] ^ 0x5c;
     }
-    outer.extend_from_slice(&ih);
-    Sha256::hash(&outer)
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(data);
+    let ih = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&ih);
+    outer.finalize()
 }
 
 /// Encrypt-then-MAC using a SHA-256 counter-mode keystream and HMAC-SHA256.
@@ -163,11 +182,12 @@ pub fn encrypt(key: &[u8], plaintext: &[u8], nonce: &[u8]) -> (Vec<u8>, [u8; 32]
     let mut counter: u64 = 0;
     let mut off = 0;
     while off < plaintext.len() {
-        let mut seed = Vec::with_capacity(key.len() + nonce.len() + 8);
-        seed.extend_from_slice(key);
-        seed.extend_from_slice(nonce);
-        seed.extend_from_slice(&counter.to_be_bytes());
-        let ks = Sha256::hash(&seed);
+        // Streaming keystream block (no seed Vec allocation per block).
+        let mut h = Sha256::new();
+        h.update(key);
+        h.update(nonce);
+        h.update(&counter.to_be_bytes());
+        let ks = h.finalize();
         let n = 32.min(plaintext.len() - off);
         for i in 0..n {
             ct.push(plaintext[off + i] ^ ks[i]);
@@ -178,7 +198,8 @@ pub fn encrypt(key: &[u8], plaintext: &[u8], nonce: &[u8]) -> (Vec<u8>, [u8; 32]
     let mut tagged = Vec::with_capacity(nonce.len() + ct.len());
     tagged.extend_from_slice(nonce);
     tagged.extend_from_slice(&ct);
-    (ct, hmac_sha256(key, &tagged))
+    let tag = hmac_sha256(key, &tagged);
+    (ct, tag)
 }
 
 pub fn decrypt(key: &[u8], nonce: &[u8], ct: &[u8], tag: &[u8; 32]) -> Option<Vec<u8>> {
@@ -193,11 +214,11 @@ pub fn decrypt(key: &[u8], nonce: &[u8], ct: &[u8], tag: &[u8; 32]) -> Option<Ve
     let mut counter: u64 = 0;
     let mut off = 0;
     while off < ct.len() {
-        let mut seed = Vec::with_capacity(key.len() + nonce.len() + 8);
-        seed.extend_from_slice(key);
-        seed.extend_from_slice(nonce);
-        seed.extend_from_slice(&counter.to_be_bytes());
-        let ks = Sha256::hash(&seed);
+        let mut h = Sha256::new();
+        h.update(key);
+        h.update(nonce);
+        h.update(&counter.to_be_bytes());
+        let ks = h.finalize();
         let n = 32.min(ct.len() - off);
         for i in 0..n {
             pt.push(ct[off + i] ^ ks[i]);
@@ -283,6 +304,25 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 fn wild_match(pattern: &str, text: &str) -> bool {
+    // Fast paths for the common include/exclude shapes (e.g. "*.txt").
+    // The general DP below is O(|pattern| * |text|) with two Vec
+    // allocations per call; walk calls it per file per pattern.
+    if pattern == "*" {
+        return true;
+    }
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return pattern == text;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if !suffix.contains('*') && !suffix.contains('?') {
+            return text.len() >= suffix.len() + 1
+                && text.as_bytes()[text.len() - suffix.len() - 1] == b'.'
+                && text.ends_with(suffix);
+        }
+    }
+    if pattern.ends_with('*') && !pattern[..pattern.len() - 1].contains('*') && !pattern[..pattern.len() - 1].contains('?') {
+        return text.starts_with(&pattern[..pattern.len() - 1]);
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let mut dp = vec![false; t.len() + 1];
@@ -304,6 +344,42 @@ fn wild_match(pattern: &str, text: &str) -> bool {
         dp = next;
     }
     dp[t.len()]
+}
+
+/// Total physical RAM in bytes (best effort; 0 when undetectable).
+/// Used to size the SQLite page cache for the machine at hand instead
+/// of a fixed 16 MiB that under-uses high-end hardware.
+pub fn total_memory_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = fs::read_to_string("/proc/meminfo") {
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb: u64 = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
+                    if kb > 0 {
+                        return kb * 1024;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// SQLite cache_size in KiB (negative means KiB in SQLite). Scales with
+/// RAM: 1/16 of RAM clamped to [64 MiB, 1 GiB], defaulting to 256 MiB.
+pub fn sqlite_cache_kib() -> i64 {
+    let ram = total_memory_bytes();
+    if ram == 0 {
+        return -262144;
+    }
+    let target = (ram / 16).clamp(64 * 1024 * 1024, 1024 * 1024 * 1024);
+    let kib = (target / 1024) as i64;
+    -kib
 }
 
 pub fn xml_escape(s: &str) -> String {

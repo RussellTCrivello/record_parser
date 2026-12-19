@@ -342,6 +342,7 @@ fn build_scan_config(a: &ScanArgs, mode: Mode, roots: Vec<PathBuf>) -> ingest::S
     cfg.walk.follow_links = a.follow_links;
     cfg.walk.max_depth = a.max_depth;
     cfg.threads = a.threads;
+    cfg.walk.threads = a.threads;
     cfg.rate_limit_per_sec = a.rate_limit;
     cfg.batch_size = a.batch_size;
     cfg.buffer_kb = a.buffer_kb;
@@ -593,6 +594,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             cfg.no_source_paths = !a.keep_source_paths;
             apply_path_policy(&mut cfg);
             cfg.threads = a.threads;
+            cfg.walk.threads = a.threads;
             let summary = ingest::resume(&vault, &cfg).map_err(|e| { eprintln!("error: resume failed: {}", e); 1 })?;
             println!("resume: files={} records={} elapsed_ms={}", summary.files_done, summary.records, summary.elapsed_ms);
             Ok(())
