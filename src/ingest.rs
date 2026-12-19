@@ -247,25 +247,50 @@ fn classification_id(
 }
 
 fn upsert_field(tx: &rusqlite::Transaction, f: &crate::recognize::Field) -> Result<i64> {
+    let _tm = crate::util::timing::timer(&crate::util::timing::UPSERT);
     let (nonce, ct, tag): (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) =
         match &f.encrypted {
             Some((n, c, t)) => (Some(n.clone()), Some(c.clone()), Some(t.to_vec())),
             None => (None, None, None),
         };
-    // Upsert (not INSERT OR IGNORE): a row interned by an older scan with
-    // hash-only storage (no display/encryption) is backfilled here when the
-    // value is reprocessed with retention enabled, without disturbing rows
-    // that already carry a value. RETURNING collapses the upsert + SELECT
-    // pair into one statement with identical semantics.
+    // Probe first: after warm-up almost every lookup is a hit, and a read
+    // costs a fraction of the write an unconditional upsert performs (the
+    // write also lands in the WAL and inflates every commit). Writes happen
+    // only for genuinely new values, plus the legacy backfill: a row
+    // interned by an older scan with hash-only storage (no display) is
+    // completed here when the value is reprocessed with retention enabled,
+    // without disturbing rows that already carry a value.
+    let existing: Option<(i64, bool, bool)> = tx
+        .query_row(
+            "SELECT id, display IS NOT NULL, ciphertext IS NOT NULL FROM field_dictionary
+             WHERE category = ?1 AND value_hash = ?2",
+            params![f.category.code(), f.value_hash.to_vec()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    if let Some((id, has_display, has_ct)) = existing {
+        let needs_display = !has_display && f.display.is_some();
+        let needs_ct = !has_ct && f.encrypted.is_some();
+        if !needs_display && !needs_ct {
+            return Ok(id);
+        }
+        // Fill only the columns the row is missing (identical to the
+        // COALESCE arms of the previous unconditional upsert).
+        tx.execute(
+            "UPDATE field_dictionary SET
+               display = COALESCE(display, ?2),
+               nonce = COALESCE(nonce, ?3),
+               ciphertext = COALESCE(ciphertext, ?4),
+               tag = COALESCE(tag, ?5)
+             WHERE id = ?1",
+            params![id, f.display, nonce, ct, tag],
+        )?;
+        return Ok(id);
+    }
     let dict_id: i64 = tx.query_row(
         "INSERT INTO field_dictionary
          (category, value_hash, display, nonce, ciphertext, tag)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(category, value_hash) DO UPDATE SET
-           display = COALESCE(field_dictionary.display, excluded.display),
-           nonce = COALESCE(field_dictionary.nonce, excluded.nonce),
-           ciphertext = COALESCE(field_dictionary.ciphertext, excluded.ciphertext),
-           tag = COALESCE(field_dictionary.tag, excluded.tag)
          RETURNING id",
         params![f.category.code(), f.value_hash.to_vec(), f.display, nonce, ct, tag],
         |r| r.get(0),
@@ -305,6 +330,7 @@ fn insert_batch(
     drafts: &[Draft],
     cache: &DictCache,
 ) -> Result<()> {
+    let _tm = crate::util::timing::timer(&crate::util::timing::INSERT);
     let mut guard = lock(conn);
     let tx = guard.transaction()?;
     {
@@ -320,23 +346,29 @@ fn insert_batch(
             let class_id = cache.classification_id(&tx, &a.classification, &a.tags.join("|"))?;
             let (field_data, category_mask) = pack_analysis_fields_cached(&tx, cache, a)?;
             let record_status = if a.tags.contains(&"INVALID") { 1 } else { 0 };
-            ins_record.execute(params![
-                source_id,
-                d.line_no,
-                d.byte_offset,
-                d.length,
-                a.exact_fp.to_vec(),
-                a.norm_fp.to_vec(),
-                class_id,
-                category_mask,
-                field_data,
-                a.confidence as i64,
-                record_status,
-                content_id,
-            ])?;
+            {
+                let _tm = crate::util::timing::timer(&crate::util::timing::RECORD);
+                ins_record.execute(params![
+                    source_id,
+                    d.line_no,
+                    d.byte_offset,
+                    d.length,
+                    a.exact_fp.to_vec(),
+                    a.norm_fp.to_vec(),
+                    class_id,
+                    category_mask,
+                    field_data,
+                    a.confidence as i64,
+                    record_status,
+                    content_id,
+                ])?;
+            }
         }
     }
-    tx.commit()?;
+    {
+        let _tm = crate::util::timing::timer(&crate::util::timing::COMMIT);
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -404,6 +436,7 @@ struct ProgressSnapshot {
 }
 
 fn emit_progress(snap: Option<ProgressSnapshot>, conn: &Arc<Mutex<Connection>>, job_id: i64) {
+    let _tm = crate::util::timing::timer(&crate::util::timing::PROGRESS);
     if let Some(s) = snap {
         eprint!("{}", s.line);
         let _ = std::io::stderr().flush();
@@ -559,15 +592,18 @@ fn process_file(
     // The fingerprint is the one run_scan already computed for change
     // detection: passing it in avoids reading and hashing every changed
     // file a second time.
-    let (content_id, created) = archive::put_content_parallel_with_fp(
-        conn,
-        vault_root,
-        path,
-        fp,
-        cfg.mode,
-        cfg.compression_level,
-        !cfg.no_source_paths,
-    )?;
+    let (content_id, created) = {
+        let _tm = crate::util::timing::timer(&crate::util::timing::ARCHIVE);
+        archive::put_content_parallel_with_fp(
+            conn,
+            vault_root,
+            path,
+            fp,
+            cfg.mode,
+            cfg.compression_level,
+            !cfg.no_source_paths,
+        )?
+    };
 
     let guard = lock(conn);
     let existing: Option<(i64, i64)> = guard
@@ -668,7 +704,10 @@ fn serial_line_pass(
 
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
+        let n = {
+            let _rt = crate::util::timing::timer(&crate::util::timing::READ);
+            reader.read_until(b'\n', &mut buf)?
+        };
         if n == 0 {
             break;
         }
@@ -758,6 +797,7 @@ enum ChunkMsg {
 /// reproduce the serial pass exactly (every read_until call counts, empty
 /// lines included; an unterminated final line counts once).
 fn find_chunk_ranges(path: &Path, target: u64) -> Result<(Vec<(u64, u64, i64, i64)>, i64)> {
+    let _tm = crate::util::timing::timer(&crate::util::timing::RANGES);
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     let mut ranges: Vec<(u64, u64, i64, i64)> = Vec::new();
@@ -832,7 +872,10 @@ fn analyze_chunk(
     let mut covered: u64 = 0;
     loop {
         buf.clear();
-        let n = take.read_until(b'\n', &mut buf)?;
+        let n = {
+            let _rt = crate::util::timing::timer(&crate::util::timing::READ);
+            take.read_until(b'\n', &mut buf)?
+        };
         if n == 0 {
             break;
         }

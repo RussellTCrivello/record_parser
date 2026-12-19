@@ -509,6 +509,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
                     cfg.mode.as_str(), summary.files_seen, summary.files_done, summary.files_skipped,
                     summary.records, summary.new_content_objects, summary.retries, summary.elapsed_ms);
                 println!("formats={:?}", summary.formats);
+                crate::util::timing::report("scan");
                 if !summary.warnings.is_empty() {
                     let mut kinds: Vec<_> = summary.warnings.iter().collect();
                     kinds.sort_by(|a, b| b.1.cmp(a.1));

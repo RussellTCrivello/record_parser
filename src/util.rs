@@ -580,3 +580,71 @@ mod tests {
         assert!(glob_match("a?c", "abc"));
     }
 }
+
+/// Environment-gated phase timers (`DV_TIMING=1`): whole-run totals for
+/// analysis, line reads, inserts, progress writes, chunk discovery, and
+/// archive storage. Zero overhead when disabled.
+pub mod timing {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    pub static ANALYZE: AtomicU64 = AtomicU64::new(0);
+    pub static READ: AtomicU64 = AtomicU64::new(0);
+    pub static INSERT: AtomicU64 = AtomicU64::new(0);
+    pub static PROGRESS: AtomicU64 = AtomicU64::new(0);
+    pub static RANGES: AtomicU64 = AtomicU64::new(0);
+    pub static ARCHIVE: AtomicU64 = AtomicU64::new(0);
+    pub static UPSERT: AtomicU64 = AtomicU64::new(0);
+    pub static RECORD: AtomicU64 = AtomicU64::new(0);
+    pub static COMMIT: AtomicU64 = AtomicU64::new(0);
+
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DV_TIMING").is_ok())
+    }
+
+    pub struct Timer {
+        slot: &'static AtomicU64,
+        start: Option<Instant>,
+    }
+
+    pub fn timer(slot: &'static AtomicU64) -> Timer {
+        Timer {
+            slot,
+            start: on().then(Instant::now),
+        }
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if let Some(start) = self.start {
+                let nanos = start.elapsed().as_nanos() as u64;
+                self.slot.fetch_add(nanos, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn ms(v: u64) -> f64 {
+        v as f64 / 1_000_000.0
+    }
+
+    pub fn report(label: &str) {
+        if !on() {
+            return;
+        }
+        let g = |s: &AtomicU64| s.load(Ordering::Relaxed);
+        eprintln!(
+            "[timing] {label} analyze={:.0}ms read={:.0}ms insert={:.0}ms (upsert={:.0} record={:.0} commit={:.0}) progress={:.0}ms ranges={:.0}ms archive={:.0}ms",
+            ms(g(&ANALYZE)),
+            ms(g(&READ)),
+            ms(g(&INSERT)),
+            ms(g(&UPSERT)),
+            ms(g(&RECORD)),
+            ms(g(&COMMIT)),
+            ms(g(&PROGRESS)),
+            ms(g(&RANGES)),
+            ms(g(&ARCHIVE)),
+        );
+    }
+}
