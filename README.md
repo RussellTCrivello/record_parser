@@ -47,6 +47,102 @@ cargo build --release
 
 Supplied Windows logs (not retained in this repository) reported a successful release compilation and CLI help output; that result has not been re-validated here. An offline Windows build from vendored dependencies is currently unverified: the vendor set used for offline Linux builds contains resolution-only stubs for `windows-sys`, `windows-link`, and `hermit-abi`, which must be replaced with the real crates, together with a Windows std toolchain, before a genuine offline Windows build can be produced. Full runtime smoke testing on Windows remains pending. Before production use there, replace the documented non-`/dev/urandom` random fallback with an OS CSPRNG.
 
+## Usage
+
+Every command takes `--vault <PATH>` (or the `DATAVAULT_HOME` environment
+variable) naming the vault directory; it is created on first use. Without
+either, the vault lives at `<home>/.datavault`. The examples below assume
+`datavault` is on `PATH` — in a source checkout it is
+`./target/release/datavault`.
+
+### End-to-end workflow
+
+```sh
+# 1. Index a corpus. Originals are never modified.
+datavault scan /data/corpus --mode reference --extensions txt,log,csv
+
+# 2. Watch or steer a running scan from another terminal.
+datavault jobs --watch 10
+datavault control --job 3 --pause       # then --resume or --cancel
+
+# 3. Recover from interruption (crash, reboot, kill -9): safe at any point.
+datavault resume
+
+# 4. Search the metadata index (works without touching source files).
+datavault search --type email --limit 100
+datavault search --classification PASSWORD --json --limit 500
+
+# 4b. Search original file contents (scan with --keep-source-paths first;
+#     default hmac-keyed paths cannot be opened for content search).
+datavault scan /data/corpus --keep-source-paths
+datavault search --pattern "password=" --literal -i -n --context 1
+
+# 5. Export on demand (never a permanent copy).
+datavault export --format csv  --output organized.csv
+datavault export --format xlsx --output organized.xlsx \
+    --columns url,email,password --redact
+
+# 6. Verify integrity (exit 3 if problems are found).
+datavault verify --integrity
+
+# 7. Measured storage accounting.
+datavault stats --storage-breakdown
+
+# 8. Snapshot and restore. Restore is DESTRUCTIVE: it replaces the vault
+#    at --vault with the contents of the backup directory.
+datavault backup  /mnt/backups/datavault-2026-12-19
+datavault --vault "$HOME/.datavault" restore /mnt/backups/datavault-2026-12-19
+```
+
+Long-running corpora: scans are interruption-safe and resumable (see
+*Incremental processing and recovery*), `-j 0` (the default) uses every
+core, `--rate-limit` caps ingest, `--queue-capacity` applies backpressure,
+and `--quiet` silences progress. Every command accepts `--help` for its
+full flag list.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success — also `--help`, `--version`, and a user-cancelled scan. |
+| `1` | Runtime failure: vault/SQLite/IO errors, invalid content-search regex. |
+| `2` | Usage error, unknown flag/value, or a scan/search matching nothing. |
+| `3` | `verify` completed but found integrity problems. |
+
+Per-file scan errors are isolated: they are recorded and listed in the
+summary, and the scan still exits 0. The full table and edge cases are in
+[COMMAND_REFERENCE.md](COMMAND_REFERENCE.md).
+
+## Commands
+
+All 18 subcommands of `datavault` (`datavault <command> --help` prints the
+complete flag list and defaults for each):
+
+| Command | Purpose |
+|---|---|
+| `scan` | Discover files, recognise records, build the compact index |
+| `import` | Scan an explicit list of files |
+| `resume` | Continue interrupted / pending scan jobs |
+| `jobs` | List running and completed jobs with live metrics (`--watch N`) |
+| `control` | Pause, resume, or cancel a running job (`--job ID`) |
+| `search` | Metadata search, or ripgrep-style original-content search (`--pattern`) |
+| `export` | On-demand CSV/XLSX export (filters, `--columns`, `--redact`, `--prune`) |
+| `verify` | Verify database, archive blocks, and source references (`--integrity`) |
+| `stats` | Measured storage accounting (`--storage-breakdown`, `--json`, `--persist`) |
+| `dedup` | Recompute file/record/normalised duplicate groups |
+| `index` | Rebuild duplicate groups and SQLite query statistics |
+| `classify` | Re-run recognition on already-indexed records |
+| `compress` | Migrate reference-mode sources into compressed archival storage |
+| `optimize` | WAL checkpoint, ANALYZE, optional `--vacuum` / `--compact` |
+| `config` | Show or change vault configuration (`--list`, `--get`, `--set KEY=VALUE`) |
+| `backup` | Snapshot the vault to a directory |
+| `restore` | Restore a vault snapshot (destructive to the target vault) |
+| `help` | Print help for a subcommand |
+
+[COMMAND_REFERENCE.md](COMMAND_REFERENCE.md) reproduces every command's
+`--help` output verbatim and documents every setting, default, behaviour,
+and exit code.
+
 ## PowerShell quick start
 
 ```powershell

@@ -13,8 +13,9 @@ each setting: syntax, default value, and effect. Behaviour that is not visible
 in `--help` (exit codes, defaults applied in code, side effects, edge cases)
 is documented from the source.
 
-Companion documents: `README.md` (overview, storage model, security model),
-`ACCEPTANCE_REPORT.md` (verification history).
+Companion documents: `README.md` (overview, usage workflow, full command
+list, storage model, security model), `ACCEPTANCE_REPORT.md` (verification
+history).
 
 ---
 
