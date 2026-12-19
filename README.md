@@ -6,6 +6,8 @@ The executable is `datavault` on Linux and `datavault.exe` on Windows.
 
 **Complete command reference:** [COMMAND_REFERENCE.md](COMMAND_REFERENCE.md) documents every command — verbatim `--help` text plus every setting, default, and behaviour.
 
+**Windows PowerShell reference:** [POWERSHELL_REFERENCE.md](POWERSHELL_REFERENCE.md) gives every command as a complete, long-form PowerShell invocation — the full command first, then a description of each parameter.
+
 ## Implemented capabilities
 
 - Recursive multi-root discovery with extension, include/exclude, hidden-file, symlink, and depth controls.
@@ -144,6 +146,11 @@ complete flag list and defaults for each):
 and exit code.
 
 ## PowerShell quick start
+
+For the complete PowerShell form of **every** command — the full command
+first, followed by a description of each parameter — see
+[POWERSHELL_REFERENCE.md](POWERSHELL_REFERENCE.md). The snippet below is a
+minimal end-to-end taste.
 
 ```powershell
 $DV = ".\target\release\datavault.exe"
