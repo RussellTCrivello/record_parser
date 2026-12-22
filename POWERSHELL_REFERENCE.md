@@ -227,7 +227,10 @@ CSV files start with a UTF-8 BOM and use standard quoting; XLSX cells are
 inline strings. The file is written through a staging file and renamed into
 place: a destination locked by Excel fails with an error that names the
 path and the fix (and keeps the completed staging file), instead of a bare
-access-denied message. Success prints
+access-denied message. XLSX cell text is XML-safe: characters XML 1.0
+forbids (control bytes such as `0x01`–`0x1F`) are replaced with `U+FFFD`
+so Excel never has to repair the file; CSV keeps the exact stored bytes.
+Success prints
 `export: <format> -> <path> rows=<n> sheets=<n> bytes=<n> files=<n> pruned=<n> pruned_bytes=<n>`.
 
 ---

@@ -671,6 +671,12 @@ datavault --vault <VAULT> export --format xlsx --output <FILE> --limit 1000000 -
   the completed export is kept at the staging path and the error says where.
   If the staging file itself cannot be written, it is cleaned up
   automatically.
+- **XLSX text is XML-safe:** characters that XML 1.0 forbids (control
+  bytes such as `0x01`–`0x08`, `0x0B`, `0x0C`, `0x0E`–`0x1F`, and the
+  noncharacters `U+FFFE`/`U+FFFF`) are replaced with `U+FFFD` in XLSX cell
+  text. Written verbatim they make Excel reject the sheet ("Illegal xml
+  character") and repair the file by dropping its content; CSV exports keep
+  the exact stored bytes.
 - **Splitting into multiple files:** with `--max-rows-per-file N` the result
   rolls into sibling files `<name>.part001.<ext>`, `<name>.part002.<ext>`, …
   with identical columns in every part. A result that fits in a single file
