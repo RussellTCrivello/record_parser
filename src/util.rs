@@ -382,6 +382,17 @@ pub fn sqlite_cache_kib() -> i64 {
     -kib
 }
 
+/// Escape text for embedding in XML, and sanitise it to the XML 1.0 `Char`
+/// production.
+///
+/// Markup characters become entities; characters XML 1.0 forbids (control
+/// bytes such as `0x01`-`0x08`, `0x0B`, `0x0C`, `0x0E`-`0x1F`, and the
+/// noncharacters `U+FFFE`/`U+FFFF`) cannot be expressed as character
+/// references either — writing them verbatim makes Excel reject the sheet
+/// with "Illegal xml character" and repair the file by dropping its
+/// content. Corpus data legitimately contains such bytes, so they are
+/// replaced with `U+FFFD`: the cell keeps its shape and the substitution
+/// stays visible instead of silently merging words together.
 pub fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -391,10 +402,23 @@ pub fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
+            c if is_xml10_char(c) => out.push(c),
+            _ => out.push('\u{FFFD}'),
         }
     }
     out
+}
+
+/// True when `c` belongs to the XML 1.0 `Char` production:
+/// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+fn is_xml10_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}' | '\u{A}' | '\u{D}'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -646,5 +670,61 @@ pub mod timing {
             ms(g(&RANGES)),
             ms(g(&ARCHIVE)),
         );
+    }
+}
+
+
+#[cfg(test)]
+mod xml_escape_tests {
+    use super::xml_escape;
+
+    #[test]
+    fn escapes_markup_characters() {
+        assert_eq!(
+            xml_escape(r#"<a href="x">&'y'"#),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&apos;y&apos;"
+        );
+    }
+
+    #[test]
+    fn passes_legal_xml_text_through_unchanged() {
+        let s = "héllo\ttab\nline\rreturn 世界 \u{1F600} plain ";
+        assert_eq!(xml_escape(s), s);
+    }
+
+    #[test]
+    fn replaces_xml_illegal_characters_with_replacement_char() {
+        // Control bytes forbidden by XML 1.0 (and not representable as
+        // character references) plus the noncharacters U+FFFE/U+FFFF.
+        let dirty = "a\u{1}b\u{8}c\u{B}d\u{C}e\u{1F}f\u{1E}g\u{FFFE}h\u{FFFF}i";
+        assert_eq!(
+            xml_escape(dirty),
+            "a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\u{FFFD}g\u{FFFD}h\u{FFFD}i"
+        );
+        // Tab, LF and CR are legal in XML and must survive.
+        assert_eq!(xml_escape("a\u{9}b\u{A}c\u{D}d"), "a\u{9}b\u{A}c\u{D}d");
+    }
+
+    #[test]
+    fn output_contains_only_xml10_characters() {
+        for s in [
+            "",
+            "\u{0}",
+            "\u{1}\u{B}\u{C}\u{1F}",
+            "\u{FFFE}\u{FFFF}",
+            "mixed\u{1}text\u{7F}ok", // DEL (0x7F) is legal in XML 1.0
+            "emoji \u{1F600} cjk 世界",
+        ] {
+            for c in xml_escape(s).chars() {
+                let legal = matches!(
+                    c,
+                    '\u{9}' | '\u{A}' | '\u{D}'
+                        | '\u{20}'..='\u{D7FF}'
+                        | '\u{E000}'..='\u{FFFD}'
+                        | '\u{10000}'..='\u{10FFFF}'
+                );
+                assert!(legal, "xml_escape produced illegal U+{:04X} from {s:?}", c as u32);
+            }
+        }
     }
 }

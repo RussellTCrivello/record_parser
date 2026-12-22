@@ -1010,3 +1010,80 @@ fn export_splits_into_multiple_files() {
         assert_eq!(&bytes[..2], b"PK", "part {i} must be a zip/xlsx");
     }
 }
+
+
+// ------------------------------------------------------- xlsx XML safety
+
+/// Cell text containing characters that XML 1.0 forbids (control bytes
+/// carried by corpus data) must be sanitised before it reaches sheet XML.
+/// Written verbatim, Excel reports "Illegal xml character" and repairs the
+/// workbook by dropping the sheet's content (the exact defect behind the
+/// user's `big.part001.xlsx` repair dialog).
+#[test]
+fn xlsx_cell_text_is_xml_safe() {
+    use std::io::Read;
+
+    let tmp = TempDir::new("xmlsafe");
+    let corpus = tmp.sub("corpus");
+    fs::write(
+        corpus.join("dirty.txt"),
+        b"user=al\x01ice token=se\x0bcret\x0cval plain=line\x1fend\x1emore\n",
+    )
+    .expect("write dirty corpus");
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(120));
+
+    let xlsx = tmp.path().join("dirty.xlsx");
+    let out = Command::new(bin())
+        .arg("--vault")
+        .arg(&vault)
+        .args(["export", "--format", "xlsx", "--output"])
+        .arg(&xlsx)
+        .output()
+        .expect("export");
+    let txt = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "export failed: {txt}");
+    assert!(xlsx.exists(), "xlsx missing");
+
+    let file = fs::File::open(&xlsx).expect("open xlsx");
+    let mut zip = zip::ZipArchive::new(file).expect("xlsx must be a readable zip");
+    let mut sheets = 0usize;
+    let mut saw_replacement = false;
+    for i in 0..zip.len() {
+        let name = zip.by_index(i).unwrap().name().to_string();
+        if !name.starts_with("xl/worksheets/sheet") {
+            continue;
+        }
+        let mut xml = String::new();
+        zip.by_name(&name)
+            .unwrap()
+            .read_to_string(&mut xml)
+            .expect("read sheet xml");
+        sheets += 1;
+        saw_replacement |= xml.contains('\u{FFFD}');
+        for c in xml.chars() {
+            let legal = matches!(
+                c,
+                '\u{9}' | '\u{A}' | '\u{D}'
+                    | '\u{20}'..='\u{D7FF}'
+                    | '\u{E000}'..='\u{FFFD}'
+                    | '\u{10000}'..='\u{10FFFF}'
+            );
+            assert!(
+                legal,
+                "illegal XML character U+{:04X} in {name}",
+                c as u32
+            );
+        }
+    }
+    assert!(sheets >= 1, "no worksheet parts found");
+    assert!(
+        saw_replacement,
+        "control bytes never reached the cells; the corpus did not exercise sanitisation"
+    );
+}
