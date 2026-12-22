@@ -196,6 +196,7 @@ search still works fully). An invalid regular expression exits 1.
     --path "C:\Corpus" `
     --columns "record_id,source,line,classification,confidence,email,password" `
     --max-rows-per-sheet 100000 `
+    --max-rows-per-file 100000 `
     --limit 100000 `
     --redact `
     --rtl `
@@ -213,7 +214,8 @@ search still works fully). An invalid regular expression exits 1.
 | `--classification <SUBSTRING>` | *(all)* | Classification substring filter (upper-cased), identical to `search`. |
 | `--path <SUBSTRING>` | *(all)* | Stored-path substring filter, identical to `search`. |
 | `--columns <LIST>` | *(dynamic)* | Comma-separated output columns in order. Recognised: base columns `record_id`, `source`, `line`, `classification`, `confidence`; special columns `tags` and `fields`; and any category name. Legacy overflow names (`url_2`, …) fold back to their category and the list is deduplicated. Unknown names produce empty cells. When omitted, columns are computed from the result set (one column per category present). |
-| `--max-rows-per-sheet <N>` | `100000` | XLSX only: maximum data rows per worksheet (further sheets named `Records_2`, …); clamped to at least 1. Ignored for CSV. |
+| `--max-rows-per-sheet <N>` | `100000` | XLSX only: maximum data rows per worksheet (further sheets named `Records_2`, …); clamped to 1–1,048,575 (Excel's worksheet limit). Ignored for CSV. |
+| `--max-rows-per-file <ROWS>` | `0` (single file) | Split the export into sibling part files (`<name>.part001.<ext>`, `<name>.part002.<ext>`, …) after N data rows; applies to CSV and XLSX. A result that fits in one file is written to the exact `--output` path with no `.part` suffix, so the default (0) keeps the single-file behaviour. Combine with `--max-rows-per-sheet` for XLSX. |
 | `--limit <N>` | `100000` | Maximum records exported (clamped to `[1, 1_000_000]`). Ordering is always by record id, offset always 0. |
 | `--redact` | off | Replace sensitive values (`password`, `token`, `api_key`, `access_token`, `password_hash`) with `[REDACTED]` **in this export only**. Default exports contain exact stored values. |
 | `--rtl` | off | XLSX only: right-to-left worksheet view for Arabic/Hebrew layouts. No effect on CSV. |
@@ -222,8 +224,11 @@ search still works fully). An invalid regular expression exits 1.
 | `--help`, `-h` | — | Print this command's help and exit 0. |
 
 CSV files start with a UTF-8 BOM and use standard quoting; XLSX cells are
-inline strings. Success prints
-`export: <format> -> <path> rows=<n> sheets=<n> bytes=<n> pruned=<n> pruned_bytes=<n>`.
+inline strings. The file is written through a staging file and renamed into
+place: a destination locked by Excel fails with an error that names the
+path and the fix (and keeps the completed staging file), instead of a bare
+access-denied message. Success prints
+`export: <format> -> <path> rows=<n> sheets=<n> bytes=<n> files=<n> pruned=<n> pruned_bytes=<n>`.
 
 ---
 

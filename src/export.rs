@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +18,8 @@ pub struct ExportOptions {
     pub filters: Filters,
     pub columns: Vec<String>,
     pub max_rows_per_sheet: usize,
+    /// 0 = single file; otherwise roll into `.partNNN` sibling files.
+    pub max_rows_per_file: usize,
     pub redact: bool,
     pub rtl: bool,
     pub prune: bool,
@@ -29,6 +31,7 @@ pub struct ExportSummary {
     pub rows: usize,
     pub sheets: usize,
     pub bytes: u64,
+    pub files: usize,
     pub pruned: usize,
     pub pruned_bytes: u64,
 }
@@ -179,7 +182,9 @@ fn output_path(vault: &Vault, o: &ExportOptions) -> Result<PathBuf> {
     if let Some(ref p) = o.output {
         let path = PathBuf::from(p);
         if let Some(parent) = path.parent() {
-            ensure_dir(parent)?;
+            if !parent.as_os_str().is_empty() {
+                ensure_dir(parent)?;
+            }
         }
         return Ok(path);
     }
@@ -198,14 +203,51 @@ pub fn run_export(vault: &Vault, o: &ExportOptions) -> Result<ExportSummary> {
         .par_iter()
         .map(|r| columns.iter().map(|c| cell_for(r, c, o.redact)).collect())
         .collect();
-    let path = output_path(vault, o)?;
+    let base_path = output_path(vault, o)?;
 
-    let sheets;
-    if o.format == "xlsx" {
-        sheets = write_xlsx(&path, &header, &body, o.max_rows_per_sheet.max(1), o.rtl)?;
+    // Excel cannot open a worksheet with more than 1,048,576 rows; clamp
+    // instead of emitting a workbook Excel will refuse.
+    if o.max_rows_per_sheet > 1_048_575 {
+        eprintln!(
+            "note: --max-rows-per-sheet {} exceeds the Excel worksheet limit; using 1048575",
+            o.max_rows_per_sheet
+        );
+    }
+    let sheet_rows = o.max_rows_per_sheet.clamp(1, 1_048_575);
+
+    // --max-rows-per-file rolls the export into sibling part files
+    // (out.part001.xlsx, out.part002.xlsx, ...). A result that fits in one
+    // file is always written to the exact requested path.
+    let per_file = o.max_rows_per_file;
+    let file_chunks: Vec<&[Vec<String>]> = if per_file > 0 && body.len() > per_file {
+        body.chunks(per_file).collect()
     } else {
-        write_csv(&path, &header, &body)?;
-        sheets = 1;
+        vec![&body[..]]
+    };
+    let multi = file_chunks.len() > 1;
+
+    let mut sheets = 0usize;
+    let mut bytes = 0u64;
+    for (i, chunk) in file_chunks.iter().enumerate() {
+        let path = if multi {
+            part_path(&base_path, i + 1, file_chunks.len())
+        } else {
+            base_path.clone()
+        };
+        if o.format == "xlsx" {
+            sheets += write_xlsx(&path, &header, chunk, sheet_rows, o.rtl)?;
+        } else {
+            write_csv(&path, &header, chunk)?;
+            sheets += 1;
+        }
+        bytes += file_size(&path);
+    }
+    if !multi && per_file == 0 && bytes >= 256 * 1024 * 1024 {
+        eprintln!(
+            "hint: this single {} file is {} MiB — pass --max-rows-per-file <ROWS> to split large exports into multiple files",
+            o.format,
+            bytes / (1024 * 1024)
+        );
     }
 
     let (pruned, pruned_bytes) = if o.prune { prune_exports(vault)? } else { (0, 0) };
@@ -216,17 +258,149 @@ pub fn run_export(vault: &Vault, o: &ExportOptions) -> Result<ExportSummary> {
         &now().to_string(),
     )?;
     Ok(ExportSummary {
-        path: path.clone(),
+        path: base_path,
         rows: body.len(),
         sheets,
-        bytes: file_size(&path),
+        bytes,
+        files: file_chunks.len(),
         pruned,
         pruned_bytes,
     })
 }
 
+/// Errors that commonly resolve after a short wait: Windows access/sharing
+/// violations (Excel or an antivirus holding the file) and POSIX EACCES.
+fn transient_io(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5) | Some(32)) || e.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Export failures always name the path and, for lock-shaped errors, say
+/// what to do about it — the raw OS text alone reads as a bare
+/// "Access denied" with no clue which file or why.
+fn output_error(path: &Path, action: &str, e: &io::Error) -> Box<dyn std::error::Error + Send + Sync> {
+    let mut msg = format!("cannot {action} '{}': {}", path.display(), e);
+    if matches!(e.raw_os_error(), Some(5) | Some(32)) {
+        msg.push_str(
+            " — access denied: the file is likely open in Excel or locked by another program; \
+             close it, or choose a different --output path",
+        );
+    }
+    io_err(&msg)
+}
+
+/// An export is written to a staging file next to its destination (same
+/// directory = same volume) and renamed into place on success: a failed or
+/// interrupted export never leaves a truncated file at the destination, and
+/// a locked destination yields one clear, retried error instead of a
+/// partial write.
+struct Staged {
+    tmp: PathBuf,
+    dest: PathBuf,
+    keep: bool,
+}
+
+impl Staged {
+    fn new(dest: &Path) -> Result<(File, Staged)> {
+        let file_name = dest
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "export".to_string());
+        let tmp = dest.with_file_name(format!("{}.tmp-{}", file_name, std::process::id()));
+        let mut last_err: Option<io::Error> = None;
+        for attempt in 0..8 {
+            match File::create(&tmp) {
+                Ok(file) => {
+                    return Ok((
+                        file,
+                        Staged {
+                            tmp,
+                            dest: dest.to_path_buf(),
+                            keep: false,
+                        },
+                    ))
+                }
+                Err(e) => {
+                    if transient_io(&e) && attempt < 7 {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(150));
+                        continue;
+                    }
+                    let _ = fs::remove_file(&tmp);
+                    return Err(output_error(dest, "create", &e));
+                }
+            }
+        }
+        Err(output_error(dest, "create", last_err.as_ref().unwrap()))
+    }
+
+    /// Move the staged file onto the destination (replacing it). On a locked
+    /// destination the staged file is kept and named in the error so no
+    /// written data is lost.
+    fn commit(mut self) -> Result<()> {
+        let mut last_err: Option<io::Error> = None;
+        for attempt in 0..8 {
+            match fs::rename(&self.tmp, &self.dest) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if transient_io(&e) && attempt < 7 {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(150));
+                        continue;
+                    }
+                    let locked = matches!(e.raw_os_error(), Some(5) | Some(32));
+                    if locked {
+                        // Keep the completed file: deleting it would destroy
+                        // the only copy of a finished export.
+                        self.keep = true;
+                    }
+                    let mut msg = format!("cannot write '{}': {}", self.dest.display(), e);
+                    if locked {
+                        msg.push_str(
+                            " — access denied: the destination is likely open in Excel or locked \
+                             by another program; close it, or choose a different --output path",
+                        );
+                        msg.push_str(&format!(
+                            " (your completed export was kept at '{}')",
+                            self.tmp.display()
+                        ));
+                    }
+                    return Err(io_err(&msg));
+                }
+            }
+        }
+        Err(io_err(&format!(
+            "cannot write '{}': {}",
+            self.dest.display(),
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        )))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// Sibling name for part N of a split export: `out.xlsx` -> `out.part001.xlsx`.
+fn part_path(base: &Path, index: usize, total: usize) -> PathBuf {
+    let width = total.to_string().len().max(3);
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "export".to_string());
+    let mut name = format!("{}.part{:0width$}", stem, index, width = width);
+    if let Some(ext) = base.extension() {
+        name.push('.');
+        name.push_str(&ext.to_string_lossy());
+    }
+    base.with_file_name(name)
+}
+
 fn write_csv(path: &Path, header: &[String], body: &[Vec<String>]) -> Result<()> {
-    let mut file = File::create(path)?;
+    let (mut file, staged) = Staged::new(path)?;
     // UTF-8 BOM helps spreadsheet applications detect Unicode (incl. Arabic/RTL).
     file.write_all(&[0xEF, 0xBB, 0xBF])?;
     let mut wtr = csv::WriterBuilder::new().from_writer(file);
@@ -235,6 +409,8 @@ fn write_csv(path: &Path, header: &[String], body: &[Vec<String>]) -> Result<()>
         wtr.write_record(row)?;
     }
     wtr.flush()?;
+    drop(wtr);
+    staged.commit()?;
     Ok(())
 }
 
@@ -341,7 +517,8 @@ fn write_xlsx(
         sheets_xml
     );
 
-    let mut zip = ZipWriter::new(File::create(path)?);
+    let (file, staged) = Staged::new(path)?;
+    let mut zip = ZipWriter::new(file);
     let mut parts: Vec<(String, String)> = vec![
         ("[Content_Types].xml".into(), content_types),
         ("_rels/.rels".into(), root_rels.into()),
@@ -368,6 +545,7 @@ fn write_xlsx(
         zip.write_all(data.as_bytes())?;
     }
     zip.finish()?;
+    staged.commit()?;
     Ok(sheet_count)
 }
 
@@ -387,14 +565,29 @@ pub fn prune_exports(vault: &Vault) -> Result<(usize, u64)> {
     }
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        if !entry.metadata()?.is_file() {
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.is_file() {
             continue;
         }
-        let modified = entry.metadata()?.modified()?;
+        let modified = match meta.modified() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
         if modified < cutoff {
-            bytes += file_size(&entry.path());
-            fs::remove_file(entry.path())?;
-            removed += 1;
+            let path = entry.path();
+            let size = file_size(&path);
+            // Best effort: a stale export that is locked (open in Excel)
+            // must not fail the whole export run.
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    bytes += size;
+                    removed += 1;
+                }
+                Err(e) => eprintln!("[warn] prune: skipped '{}': {}", path.display(), e),
+            }
         }
     }
     Ok((removed, bytes))
