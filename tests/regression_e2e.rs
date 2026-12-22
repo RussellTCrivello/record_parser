@@ -901,3 +901,112 @@ fn chunked_analysis_parity_with_serial() {
         );
     }
 }
+
+// ------------------------------------------------------------ export split
+
+/// `--max-rows-per-file` rolls a large export into sibling part files; a
+/// result that fits stays at the exact requested path (single-file
+/// behaviour unchanged). All parts carry the identical header.
+#[test]
+fn export_splits_into_multiple_files() {
+    let tmp = TempDir::new("exportsplit");
+    let corpus = tmp.sub("corpus");
+    write_corpus(&corpus, 4, 500); // 2000 records
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    scan_to_completion(&vault, &corpus, &logs, Duration::from_secs(120));
+
+    let run = |args: &[&str]| -> (bool, String) {
+        let out = Command::new(bin())
+            .arg("--vault")
+            .arg(&vault)
+            .args(args)
+            .output()
+            .expect("run datavault");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+
+    // Fits in one file: written to the exact path, no .part suffix.
+    let single = tmp.path().join("single.csv");
+    let (ok, out) = run(&[
+        "export",
+        "--format",
+        "csv",
+        "--output",
+        single.to_str().unwrap(),
+        "--max-rows-per-file",
+        "1000000",
+    ]);
+    assert!(ok, "single export failed: {out}");
+    assert!(single.exists(), "single-part export must use the exact path");
+    assert!(
+        !tmp.path().join("single.part001.csv").exists(),
+        "no part files when everything fits"
+    );
+
+    // 2000 rows / 600 per file -> exactly four parts.
+    let split = tmp.path().join("split.csv");
+    let (ok, out) = run(&[
+        "export",
+        "--format",
+        "csv",
+        "--output",
+        split.to_str().unwrap(),
+        "--max-rows-per-file",
+        "600",
+        "--limit",
+        "100000",
+    ]);
+    assert!(ok, "split export failed: {out}");
+    assert!(!split.exists(), "base path must not exist when split");
+    let mut total = 0usize;
+    let mut headers: Vec<String> = Vec::new();
+    for i in 1..=4 {
+        let part = tmp.path().join(format!("split.part{:03}.csv", i));
+        assert!(part.exists(), "missing part {i}: {out}");
+        let body = fs::read_to_string(&part).unwrap();
+        let mut lines = body.lines();
+        let header = lines
+            .next()
+            .expect("header")
+            .trim_start_matches('\u{feff}')
+            .to_string();
+        headers.push(header);
+        total += lines.filter(|l| !l.is_empty()).count();
+    }
+    assert_eq!(total, 2000, "part row counts must sum to the full export");
+    assert!(
+        headers.iter().all(|h| *h == headers[0]),
+        "every part must carry the identical header"
+    );
+    assert!(
+        !tmp.path().join("split.part005.csv").exists(),
+        "no extra parts"
+    );
+
+    // XLSX parts are valid zip files.
+    let xlsx = tmp.path().join("big.xlsx");
+    let (ok, out) = run(&[
+        "export",
+        "--format",
+        "xlsx",
+        "--output",
+        xlsx.to_str().unwrap(),
+        "--max-rows-per-file",
+        "500",
+    ]);
+    assert!(ok, "split xlsx export failed: {out}");
+    assert!(!xlsx.exists(), "base xlsx must not exist when split");
+    for i in 1..=4 {
+        let part = tmp.path().join(format!("big.part{:03}.xlsx", i));
+        let bytes = fs::read(&part).unwrap_or_else(|e| panic!("missing part {i}: {e}"));
+        assert_eq!(&bytes[..2], b"PK", "part {i} must be a zip/xlsx");
+    }
+}

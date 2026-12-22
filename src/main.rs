@@ -183,6 +183,8 @@ struct ExportArgs {
     columns: Option<String>,
     #[clap(long, default_value_t = 100_000, help = "Rows per XLSX worksheet")]
     max_rows_per_sheet: usize,
+    #[clap(long, default_value_t = 0, value_name = "ROWS", help = "Split the export into multiple part files after N data rows (0 = single file)")]
+    max_rows_per_file: usize,
     #[clap(long, default_value_t = 100_000)]
     limit: usize,
     #[clap(long, help = "Redact sensitive values in this export (default: exact stored values)")]
@@ -635,13 +637,14 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
                 filters: f,
                 columns: split_list(&a.columns),
                 max_rows_per_sheet: a.max_rows_per_sheet,
+                max_rows_per_file: a.max_rows_per_file,
                 redact: a.redact,
                 rtl: a.rtl,
                 prune: a.prune,
             };
             let s = export::run_export(&vault, &o).map_err(|e| { eprintln!("error: export failed: {}", e); 1 })?;
-            println!("export: {} -> {} rows={} sheets={} bytes={} pruned={} pruned_bytes={}",
-                a.format, s.path.display(), s.rows, s.sheets, s.bytes, s.pruned, s.pruned_bytes);
+            println!("export: {} -> {} rows={} sheets={} bytes={} files={} pruned={} pruned_bytes={}",
+                a.format, s.path.display(), s.rows, s.sheets, s.bytes, s.files, s.pruned, s.pruned_bytes);
             Ok(())
         }
         Command::Stats(a) => {

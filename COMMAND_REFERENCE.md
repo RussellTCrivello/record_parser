@@ -11,7 +11,9 @@ For each command it first reproduces the full `--help` text exactly as printed
 by the built binary (`datavault 1.0.0`), followed by a complete description of
 each setting: syntax, default value, and effect. Behaviour that is not visible
 in `--help` (exit codes, defaults applied in code, side effects, edge cases)
-is documented from the source.
+is documented from the source. Each command section also carries worked
+**examples** — complete command variations covering its main use cases —
+between the settings table and the behaviour notes.
 
 Companion documents: `README.md` (overview, usage workflow, full command
 list, storage model, security model), `POWERSHELL_REFERENCE.md` (every
@@ -71,6 +73,24 @@ SUBCOMMANDS:
 1. `$DATAVAULT_HOME` if set (even if empty-relative; used verbatim as a path).
 2. `$HOME/.datavault` (Unix) or `$USERPROFILE/.datavault` (Windows).
 3. `./.datavault` in the current directory.
+
+### Global examples
+
+```text
+# Create/index a vault from a corpus (the vault is created on first scan)
+datavault --vault <VAULT> scan <PATH>
+
+# Inspect what was indexed
+datavault --vault <VAULT> stats
+datavault --vault <VAULT> search --type email --limit 50
+
+# Produce an export and verify integrity
+datavault --vault <VAULT> export --format xlsx --output <FILE> --limit 100000
+datavault --vault <VAULT> verify --integrity
+
+# Any command can print its own complete help
+datavault help scan
+```
 
 ### Environment variables
 
@@ -334,6 +354,26 @@ OPTIONS:
 | `--max-memory-mb <N>` | `0` | Approximate memory budget in MiB; `0` = unlimited. Its only effect is capping the effective queue capacity as described under `--queue-capacity`. |
 | `-q`, `--quiet` | off | Suppress the stderr progress line and the stdout summary block. Errors, if any, are still recorded in the vault (`processing_errors`). |
 
+#### Examples
+
+```text
+# Basic: index one or more roots with defaults (vault is created on first scan)
+datavault --vault <VAULT> scan <PATH>
+datavault --vault <VAULT> scan <PATH1> <PATH2> --mode archive
+
+# File selection: extensions, include/exclude globs, hidden files, symlinks, depth
+datavault --vault <VAULT> scan <PATH> --extensions "txt,log,csv" --include "*.txt,*.log" --exclude "*.tmp,*.bak" --hidden --follow-links --max-depth 8
+
+# Throughput tuning and pacing: workers, batches, buffers, compression, backpressure, rate cap
+datavault --vault <VAULT> scan <PATH> --threads 8 --batch-size 1000 --buffer-kb 256 --compression-level 9 --queue-capacity 256 --rate-limit 5000
+
+# Privacy and robustness: hashed-only secrets, forced re-index, retries, memory budget, quiet
+datavault --vault <VAULT> scan <PATH> --no-store-secrets --force --retry-limit 2 --max-memory-mb 4096 --shutdown-timeout-ms 10000 --quiet
+
+# Provenance and extras: keep plaintext paths, named --input root, oversized lines, binary files, demo recognizers
+datavault --vault <VAULT> scan --input <PATH> --keep-source-paths --max-line-bytes 2097152 --include-binary --custom-recognizers
+```
+
 #### Behaviour
 
 - Creates the vault if it does not exist. One `processing_jobs` row per run
@@ -465,6 +505,22 @@ recognised records. Filters behave identically in `export`.
 | `-n`, `--line-numbers` | off | Content mode: include the line number in match lines (`path:line:text [CLASS]` instead of `path:text [CLASS]`). Context lines always show line numbers. |
 | `-j`, `--threads <N>` | `0` | Content mode: worker threads of the internal Rayon pool. `0` = Rayon default (all cores). Metadata mode is single-query and ignores this. |
 
+#### Examples
+
+```text
+# Metadata search: category filter, paging, ordering
+datavault --vault <VAULT> search --type email --limit 100 --offset 0 --sort confidence
+
+# Metadata search: path/classification/status filters, duplicates only, JSON output
+datavault --vault <VAULT> search --path <SUBSTRING> --classification PASSWORD --status error --duplicate --json
+
+# Content search (requires --pattern): literal, case-insensitive, whole-word, context, line numbers
+datavault --vault <VAULT> search --pattern "secret" --literal --ignore-case --whole-word --context 2 --line-numbers
+
+# Content search: regular expression with dedicated worker threads
+datavault --vault <VAULT> search --pattern "(api[_-]?key|token)\s*=" --regex --threads 8 --limit 50
+```
+
 #### Behaviour and output formats
 
 - **Metadata text output**, per record: `#<id> <path> :<line> [<classification>] conf=<n>[ duplicate]`
@@ -516,6 +572,10 @@ OPTIONS:
         --limit <LIMIT>
             [default: 100000]
 
+        --max-rows-per-file <ROWS>
+            Split the export into multiple part files after N data rows (0 = single file) [default:
+            0]
+
         --max-rows-per-sheet <MAX_ROWS_PER_SHEET>
             Rows per XLSX worksheet [default: 100000]
 
@@ -555,11 +615,31 @@ OPTIONS:
 | `--classification <SUBSTRING>` | *(all)* | Classification substring filter (upper-cased), identical to `search`. |
 | `--path <SUBSTRING>` | *(all)* | Stored-path substring filter, identical to `search`. |
 | `--columns <LIST>` | *(dynamic)* | Comma-separated output columns, in order. Recognised names: the base columns `record_id`, `source`, `line`, `classification`, `confidence`; the special columns `tags` (pipe-joined structural tags) and `fields` (combined `category=value` list joined with `; `); and any category name. **Consolidation:** legacy overflow names (`url_2`, `email_3`, …) are folded back to their category, and the list is deduplicated, so header names are always unique. Unknown names produce empty cells. When omitted, columns are computed from the result set (see *Behaviour*). |
-| `--max-rows-per-sheet <N>` | `100000` | XLSX only: maximum data rows per worksheet (further sheets are named `Records_2`, `Records_3`, …). Values below 1 are clamped to 1. Ignored for CSV. |
+| `--max-rows-per-sheet <N>` | `100000` | XLSX only: maximum data rows per worksheet (further sheets are named `Records_2`, `Records_3`, …). Clamped to the range 1–1,048,575 (Excel's worksheet limit); out-of-range values print a note. Ignored for CSV. |
+| `--max-rows-per-file <ROWS>` | `0` (single file) | Split the export into multiple sibling files after N data rows: `<name>.part001.<ext>`, `<name>.part002.<ext>`, … (part-number width grows with the part count; every part carries its own header / sheet structure). Applies to CSV **and** XLSX — combine with `--max-rows-per-sheet` for XLSX (files roll every N rows, sheets every M rows). When the whole result fits in one file it is written to the exact `--output` path with no `.part` suffix, so small exports behave exactly as before. |
 | `--limit <N>` | `100000` | Maximum records exported (clamped to `[1, 1_000_000]` by the query layer). Offset is always 0 and ordering is always by record id for exports. |
 | `--redact` | off | Replace sensitive-category values (`password`, `token`, `api_key`, `access_token`, `password_hash`) with `[REDACTED]` in this export only. Default exports contain the exact stored values. |
 | `--rtl` | off | XLSX only: right-to-left worksheet view (`sheetView rightToLeft=1`) for Arabic/Hebrew layouts. No effect on CSV. |
-| `--prune` | off | After writing, delete files in `<vault>/exports/` older than meta `export_retention_days` days (unset/`0` prunes nothing). Counts are reported in the summary line. |
+| `--prune` | off | After writing, delete files in `<vault>/exports/` older than meta `export_retention_days` days (unset/`0` prunes nothing). Counts are reported in the summary line. Deletion is best-effort: files that cannot be removed (open in Excel, permission denied) are skipped with a `[warn]` line and never fail the export. |
+
+#### Examples
+
+```text
+# Plain CSV to the default location (<vault>/exports/export-<unix_seconds>.csv)
+datavault --vault <VAULT> export
+
+# Filtered CSV with explicit columns and a record cap
+datavault --vault <VAULT> export --format csv --output <FILE> --type email --status ok --classification PASSWORD --path <SUBSTRING> --columns "record_id,source,line,classification,confidence,email,password" --limit 50000
+
+# XLSX with worksheet rolling, right-to-left view, redaction and pruning of old exports
+datavault --vault <VAULT> export --format xlsx --output <FILE> --max-rows-per-sheet 100000 --rtl --redact --prune
+
+# Split a very large CSV into multiple part files (files=3 for 250k rows at 100k per file)
+datavault --vault <VAULT> export --format csv --output <FILE> --limit 1000000 --max-rows-per-file 100000
+
+# Split XLSX: files roll every N rows while sheets roll every M rows inside each file
+datavault --vault <VAULT> export --format xlsx --output <FILE> --limit 1000000 --max-rows-per-file 500000 --max-rows-per-sheet 100000
+```
 
 #### Behaviour
 
@@ -578,10 +658,26 @@ OPTIONS:
   standard quoting. XLSX cells are inline strings. An empty result still
   produces a header-only CSV / single-sheet XLSX.
 - On success prints
-  `export: <format> -> <path> rows=<n> sheets=<n> bytes=<n> pruned=<n> pruned_bytes=<n>`
+  `export: <format> -> <path> rows=<n> sheets=<n> bytes=<n> files=<n> pruned=<n> pruned_bytes=<n>`
   and records meta `last_export_at` (Unix seconds). Exports are generated on
   demand; the file in `exports/` is a disposable artefact (subject to
   `--prune`), never the only copy of anything.
+- **Atomic, lock-aware writes:** the destination is written through a
+  staging file beside it (`<name>.tmp-<pid>`) that is renamed into place, so
+  a failed or interrupted export never leaves a truncated file at `--output`.
+  When the destination is locked (for example open in Excel on Windows), the
+  rename is retried briefly and then fails with an error that **names the
+  path and the remedy** ("close it, or choose a different --output path");
+  the completed export is kept at the staging path and the error says where.
+  If the staging file itself cannot be written, it is cleaned up
+  automatically.
+- **Splitting into multiple files:** with `--max-rows-per-file N` the result
+  rolls into sibling files `<name>.part001.<ext>`, `<name>.part002.<ext>`, …
+  with identical columns in every part. A result that fits in a single file
+  is always written to the exact `--output` path (no `.part` suffix), so
+  existing scripts keep working when they stay under the threshold. Without
+  the flag, exports of 256 MiB or more print a stderr hint suggesting
+  `--max-rows-per-file`.
 
 
 
@@ -610,6 +706,19 @@ OPTIONS:
 | `--storage-breakdown` | off | Add the extended breakdown section: per-index storage costs measured by separate scratch-copy experiments (explicitly *not additive*) and, when savings are negative, a list of diagnosed causes. |
 | `--json` | off | Print a single-line JSON object instead of the text report (keys below). Also implies the breakdown computations. |
 | `--persist` | off | Insert this measurement as a row into `storage_statistics` (`captured_at`, `mode` 0, input/db/archive/export bytes, unique files/records, dedup bytes saved, net savings) before printing. |
+
+#### Examples
+
+```text
+# Summary accounting for the whole vault
+datavault --vault <VAULT> stats
+
+# Per-category / per-mode breakdown
+datavault --vault <VAULT> stats --storage-breakdown
+
+# Machine-readable output, persisted as a storage_statistics row
+datavault --vault <VAULT> stats --json --persist
+```
 
 #### Behaviour
 
@@ -652,6 +761,16 @@ OPTIONS:
 | Setting | Default | Description |
 |---|---|---|
 | `--integrity` | off | Accepted for compatibility. **Currently has no effect**: the full check suite below always runs. |
+
+#### Examples
+
+```text
+# Default: database consistency plus source-reference checks
+datavault --vault <VAULT> verify
+
+# Full: additionally verify archive block checksums and content hashes
+datavault --vault <VAULT> verify --integrity
+```
 
 #### Behaviour
 
@@ -701,6 +820,19 @@ secrets retained, no rate limit, display cap 256, line cap 1 MiB).
 | `--keep-source-paths` | off | Store plaintext source paths for newly processed files. |
 | `-q`, `--quiet` | off | Accepted for symmetry; the final `resume: files=… records=… elapsed_ms=…` line is printed regardless. |
 
+#### Examples
+
+```text
+# Continue all interrupted/pending scan jobs with default settings
+datavault --vault <VAULT> resume
+
+# Resume with explicit mode, worker count and provenance policy
+datavault --vault <VAULT> resume --mode archive --threads 8 --keep-source-paths
+
+# Silent resume (no progress line, no summary block)
+datavault --vault <VAULT> resume --quiet
+```
+
 #### Behaviour
 
 Collects the distinct roots of all unfinished jobs (`state != done` with a
@@ -733,6 +865,13 @@ OPTIONS:
 | Setting | Default | Description |
 |---|---|---|
 | `DIR` (positional) | *(required)* | Destination directory (created if needed). |
+
+#### Examples
+
+```text
+# Snapshot the vault (vault.db + vault.key + archive + sidecars) into DIR
+datavault --vault <VAULT> backup <DIR>
+```
 
 #### Behaviour
 
@@ -768,6 +907,13 @@ OPTIONS:
 | Setting | Default | Description |
 |---|---|---|
 | `DIR` (positional) | *(required)* | Source backup directory (as produced by `backup`). |
+
+#### Examples
+
+```text
+# Restore a snapshot into the destination given by --vault
+datavault --vault <DESTINATION_VAULT> restore <SNAPSHOT_DIR>
+```
 
 #### Behaviour
 
@@ -806,6 +952,19 @@ OPTIONS:
 | `--vacuum` | off | After the standard steps, run `VACUUM` (rebuild the database file, reclaiming free pages) and prune orphan `.blk` files not referenced by any `archive_blocks` row; prints reclaimed archive bytes. |
 | `--compact` | off | Same effect as `--vacuum` in the current implementation (the two flags are alternatives that trigger the identical VACUUM + orphan-archive reclaim path). |
 | `--remove-source-paths` | off | Replace every plaintext `source_files.path` with its keyed identifier `hmac:<hex(HMAC-SHA256(vault_key, path))>` and print how many rows changed. **Irreversible** for the stored rows (the plaintext paths cannot be recovered from the vault; re-scanning with `--keep-source-paths` recreates them). |
+
+#### Examples
+
+```text
+# Default: WAL checkpoint + ANALYZE + PRAGMA optimize
+datavault --vault <VAULT> optimize
+
+# Reclaim disk space: full VACUUM
+datavault --vault <VAULT> optimize --vacuum
+
+# Post-maintenance compaction plus de-identification of stored paths
+datavault --vault <VAULT> optimize --compact --remove-source-paths
+```
 
 #### Behaviour
 
@@ -846,6 +1005,19 @@ See *Vault configuration keys* for the keys the program itself maintains
 strings; setting them does not restart anything — values are read by later
 command invocations. Requires an existing vault.
 
+#### Examples
+
+```text
+# List every configuration key
+datavault --vault <VAULT> config --list
+
+# Read one key
+datavault --vault <VAULT> config --get export_retention_days
+
+# Write one key (value is everything after the first '=')
+datavault --vault <VAULT> config --set export_retention_days=30
+```
+
 ### `dedup` — duplicate-group report
 
 
@@ -864,6 +1036,13 @@ OPTIONS:
 #### Settings
 
 None. The command takes no arguments.
+
+#### Examples
+
+```text
+# Compute file/record/normalized duplicate groups on demand
+datavault --vault <VAULT> dedup
+```
 
 #### Behaviour
 
@@ -910,6 +1089,16 @@ OPTIONS:
 | `--mode <MODE>` | `archive` | Target mode: `archive` or `hybrid` only (`reference` is rejected by clap's possible-values). |
 | `--compression-level <N>` | `6` | DEFLATE level 1–9 (out-of-range values clamped) used for the newly written payload blocks. |
 
+#### Examples
+
+```text
+# Migrate every remaining reference-mode source into the archive (level 6)
+datavault --vault <VAULT> compress
+
+# Hybrid target mode with maximum compression
+datavault --vault <VAULT> compress --mode hybrid --compression-level 9
+```
+
 #### Behaviour
 
 For every `source_files` row still in reference mode (code 0), in id order:
@@ -941,6 +1130,13 @@ OPTIONS:
 #### Settings
 
 None. The command takes no arguments.
+
+#### Examples
+
+```text
+# Refresh SQLite query-planner statistics and checkpoint the WAL
+datavault --vault <VAULT> index
+```
 
 #### Behaviour
 
@@ -975,6 +1171,19 @@ OPTIONS:
 | `--limit <N>` | `10000` | Maximum records (re)classified per invocation, taken from the **lowest record ids upward**. Because the window always starts at the same head of the table, raise `--limit` to reach later records; repeated runs with the same limit largely redo the same prefix (useful to backfill it after a retention-policy change). |
 | `--store-secrets` | *(on by default)* | Retain sensitive values exactly, encrypted at rest, during reclassification. |
 | `--no-store-secrets` | off | Recognise with hash-only sensitive storage. Same precedence formula as `scan`: retention is on unless `--no-store-secrets` is given without `--store-secrets`. Note this never *erases* values already stored encrypted — dictionary backfill only fills empty fields. |
+
+#### Examples
+
+```text
+# Re-run recognition over already-indexed records (default batch 10000)
+datavault --vault <VAULT> classify
+
+# Larger batch
+datavault --vault <VAULT> classify --limit 50000
+
+# Keep only keyed hashes for sensitive values while reclassifying
+datavault --vault <VAULT> classify --no-store-secrets
+```
 
 #### Behaviour
 
@@ -1018,6 +1227,16 @@ OPTIONS:
 | `--keep-source-paths` | off | Store plaintext paths (see `scan`). |
 | `-q`, `--quiet` | off | Suppress the final `imported files=… records=…` line (progress reporting follows the scan rules). |
 
+#### Examples
+
+```text
+# Import an explicit list of files (no directory walk)
+datavault --vault <VAULT> import <FILE1> <FILE2> <FILE3>
+
+# Archive mode, provenance kept, quiet
+datavault --vault <VAULT> import <FILE> --mode archive --keep-source-paths --quiet
+```
+
 #### Behaviour
 
 Runs the normal ingestion pipeline with `ScanConfig` defaults for everything
@@ -1047,6 +1266,16 @@ OPTIONS:
 | Setting | Default | Description |
 |---|---|---|
 | `--watch <SECONDS>` | `0` | Refresh mode: print the listing once per second, N times in total (each print is followed by a 1-second sleep). `0` = print once and exit. |
+
+#### Examples
+
+```text
+# List jobs once
+datavault --vault <VAULT> jobs
+
+# Live-refresh job metrics every second for 30 seconds
+datavault --vault <VAULT> jobs --watch 30
+```
 
 #### Behaviour
 
@@ -1087,6 +1316,19 @@ OPTIONS:
 Exactly one action is expected: with none of the three flags the command exits
 2; if several are given, precedence is `--pause`, then `--resume`, then
 `--cancel`. An unknown job id exits 2. On success prints `job <ID> -> <state>`.
+
+#### Examples
+
+```text
+# Pause a running job (ID from `datavault jobs`)
+datavault --vault <VAULT> control --job 3 --pause
+
+# Resume a paused job
+datavault --vault <VAULT> control --job 3 --resume
+
+# Cancel a job
+datavault --vault <VAULT> control --job 3 --cancel
+```
 
 #### Behaviour
 
@@ -1143,6 +1385,19 @@ SUBCOMMANDS:
 
 Additionally, every command accepts `-h`/`--help` (exit 0) and the top level
 accepts `-V`/`--version` (prints `datavault 1.0.0`, exit 0).
+
+#### Examples
+
+```text
+# Top-level help (same as `datavault --help`)
+datavault help
+
+# Long help for one command (same as `datavault scan --help`)
+datavault help scan
+
+# Version
+datavault --version
+```
 
 ---
 
