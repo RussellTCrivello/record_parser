@@ -323,7 +323,54 @@ fn pack_analysis_fields_cached(
     Ok(pack_fields(&entries))
 }
 
+/// True when the boxed error is SQLite `SQLITE_BUSY` — including
+/// `SQLITE_BUSY_SNAPSHOT`, which the busy handler never sees: a deferred
+/// transaction that reads first and writes after another connection
+/// committed fails instantly with "database is locked".
+fn is_sqlite_busy(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    e.downcast_ref::<rusqlite::Error>()
+        .map(|re| {
+            matches!(
+                re,
+                rusqlite::Error::SqliteFailure(f, _)
+                    if f.code == rusqlite::ffi::ErrorCode::DatabaseBusy
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Insert one batch of records. The transaction reads dictionary rows
+/// before inserting, so a concurrent commit (the control CLI's DDL or
+/// state update, an observation command opening the vault) can poison it
+/// with `SQLITE_BUSY_SNAPSHOT`, which bypasses `busy_timeout`. An
+/// `IMMEDIATE` transaction avoids that but was measured +15..27% slower
+/// on the high-volume corpus (the write lock is held across the
+/// dictionary probes), so instead the batch is retried on a fresh
+/// snapshot — free when nothing contends, correct when something does.
 fn insert_batch(
+    conn: &Arc<Mutex<Connection>>,
+    source_id: i64,
+    content_id: Option<i64>,
+    drafts: &[Draft],
+    cache: &DictCache,
+) -> Result<()> {
+    let mut wait_ms = 5u64;
+    loop {
+        match insert_batch_once(conn, source_id, content_id, drafts, cache) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_sqlite_busy(e.as_ref()) && wait_ms <= 160 => {
+                trace_stage(&format!(
+                    "insert_batch busy, retrying snapshot in {wait_ms}ms"
+                ));
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                wait_ms *= 2;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn insert_batch_once(
     conn: &Arc<Mutex<Connection>>,
     source_id: i64,
     content_id: Option<i64>,
@@ -1170,6 +1217,7 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
     db::set_meta(&scan_conn, "max_display_bytes", &cfg.max_display_bytes.to_string())?;
     db::set_meta(&scan_conn, "store_secrets", if cfg.store_secrets { "1" } else { "0" })?;
     let shared = Arc::new(Mutex::new(scan_conn));
+    let _record_indexes = ScanIndexes(shared.clone());
     let mut registry = Registry::new()?;
     if cfg.custom_recognizers {
         registry.register(Box::new(crate::recognize::DemoRecognizer));
@@ -1301,6 +1349,17 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
         changed.len(),
         skipped
     ));
+    // Bulk-load mode: only when files actually need reprocessing do we
+    // drop the four per-record indexes (each record INSERT otherwise
+    // maintains four B-trees plus WAL amplification — measured at ~50%
+    // of scan wall time). The ScanIndexes guard rebuilds them on exit;
+    // a no-op rescan never touches them (IF NOT EXISTS makes the guard's
+    // ensure a no-op when they were never dropped).
+    if !changed.is_empty() {
+        let guard = lock(&shared);
+        db::drop_record_indexes(&guard)?;
+        trace_stage("record_indexes deferred for bulk load");
+    }
     // Checkpoint the denominator immediately: a killed/cancelled scan must
     // report how many files it saw, not files_seen=0 (previously only the
     // final UPDATE wrote it, so interrupted jobs always showed 0 seen).
@@ -1645,7 +1704,28 @@ pub fn migrate_to_archive(vault: &crate::db::Vault, target: Mode, level: u32) ->
     Ok(migrated)
 }
 
+/// Restores the scan-deferred `record_index` secondary indexes when the
+/// scan exits — normal completion, cancellation, or error. Runs inside
+/// `Drop` so no exit path can leave the vault without its query indexes;
+/// the next `db::open` would rebuild them anyway (init_schema).
+struct ScanIndexes(Arc<Mutex<Connection>>);
+
+impl Drop for ScanIndexes {
+    fn drop(&mut self) {
+        let guard = match self.0.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        match crate::db::ensure_record_indexes(&guard) {
+            Ok(()) => trace_stage("record_indexes rebuilt"),
+            Err(e) => trace_stage(&format!("record_indexes rebuild FAILED: {}", e)),
+        }
+    }
+}
+
 pub fn index_maintenance(vault: &crate::db::Vault) -> Result<()> {
+    // Also the recovery path for indexes left deferred by a killed scan.
+    crate::db::ensure_record_indexes(&vault.conn)?;
     vault.conn.execute_batch("ANALYZE; PRAGMA optimize;")?;
     db::checkpoint(&vault.conn)?;
     Ok(())
