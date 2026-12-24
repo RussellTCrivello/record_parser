@@ -236,8 +236,9 @@ ARGS:
     <PATH>...    Root directories or individual files
 
 OPTIONS:
-        --batch-size <BATCH_SIZE>
-            Records per insert transaction [default: 500]
+        --batch-size <N>
+            Records per insert transaction; omitted = hardware-adaptive (measured: 2000, or 1000
+            below 2 GiB RAM)
 
         --buffer-kb <BUFFER_KB>
             Read buffer size in KiB [default: 64]
@@ -337,7 +338,7 @@ OPTIONS:
 | `--max-depth <N>` | `64` | Maximum directory depth below each root. |
 | `-j`, `--threads`, `--workers <N>` | `0` | Number of files processed simultaneously by parallel workers. `0` = all CPU cores (fallback 4 if the core count is unavailable; explicit values are clamped to at most 1024). More workers help most on large multi-file corpora because file IO and payload compression now run in parallel (see *Behaviour*). |
 | `--rate-limit <RECORDS_PER_SECOND>` | `0` | Aggregate processing-speed cap across **all** workers, in records/second. `0` = unlimited. Implemented as a shared token bucket fed back into the insert path: throughput is smoothed to the cap (an initial burst of one second's worth of tokens is allowed), and pause/cancel stay responsive while throttled. |
-| `--batch-size <N>` | `500` | Records per insert transaction. Larger batches are faster but update progress/control checkpoints less often; the rate limiter also acquires tokens in batch-sized steps. |
+| `--batch-size <N>` | *hardware-adaptive* (measured: `2000`, or `1000` below 2 GiB RAM) | Records per insert transaction. Omitting the flag lets the hardware profile pick the measured sweet spot; larger batches are faster but update progress/control checkpoints less often; the rate limiter also acquires tokens in batch-sized steps. |
 | `--buffer-kb <N>` | `64` | Line-reader buffer size in KiB, per worker file handle. |
 | `--compression-level <N>` | `6` | DEFLATE level (1–9; values outside are clamped) for archive payload blocks in `archive`/`hybrid` modes. |
 | `--store-secrets` | *(on by default)* | Retain sensitive values **exactly**, encrypted at rest. This is the default behaviour; the flag exists for explicitness/compatibility. |
@@ -816,8 +817,9 @@ OPTIONS:
 #### Settings
 
 Only these scan settings can be overridden; everything else uses scan defaults
-(`ScanConfig` defaults: batch 500, buffer 64 KiB, compression 6, queue 128,
-secrets retained, no rate limit, display cap 256, line cap 1 MiB).
+(`ScanConfig` defaults: batch hardware-adaptive (2000, or 1000 below 2 GiB RAM),
+buffer 64 KiB, compression 6, queue 128, secrets retained, no rate limit,
+display cap 256, line cap 1 MiB).
 
 | Setting | Default | Description |
 |---|---|---|

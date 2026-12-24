@@ -189,3 +189,53 @@ verified on branch `arena/d92b3c80-record-parser`:
 - Regression e2e now has 9 tests (3 added since this report's original
   27-test total: cancel_during_early_phases, pause_resume_cancel_then_
   recovery_scan, rate_limit_caps_throughput remain green).
+
+## Addendum — 2026-12-24 hardware-aware performance and precision recognition
+
+Branch `arena/97010ebe-record-parser` (base `5034076`):
+
+- **Tests**: `cargo test --offline --release` → **48/48 passed**
+  (34 unit + 2 migration e2e + 12 regression e2e), 0 warnings on
+  `cargo check --offline --release`. Seven new precision unit tests cover:
+  email case preservation/IDN/dot-atom rejection, phone E.164 + extension +
+  national-verbatim, IPv4 octal rejection + IPv6 canonical/malformed, UUID
+  shapes (incl. `urn:uuid:`), date formats + ambiguity flagging + impossible
+  dates, URL normalization + derived registrable domain, name labels.
+- **Hardware detection (this sandbox, Linux `/proc`)**: Intel Xeon2.60 GHz,
+  2 logical / 1 physical cores, 3.85 GiB RAM, rotational storage, no GPU →
+  tier `low-end`; strategy threads=2, batch=2000, queue=128, buffer=64 KiB,
+  cache=246 MiB (SQLite negative-KiB PRAGMA convention), measured hash
+  ≈3.7 GiB/s. GPU policy `cpu-only` — the hot path (regex classification +
+  single-writer SQLite insert) is CPU-bound and no GPU runtime was detected;
+  detection is reported, never used to gate the run. The profile is cached
+  in vault meta for 24 h (hostname-checked, `DV_HW_REDETECT=1` re-detects),
+  printed on the `hw:` stderr line, and exposed by `stats` in text and JSON.
+- **Performance (2 vCPU, 30 MiB synthetic corpora)**: low-end corpus
+  37.4 s → **16.3 s** after index deferral (−56%), high-volume corpus
+  31.9 s → **19.7 s** (−38%); no-op rescan **157 ms**. Batch sweep
+  (500/1000/2000/4000/8000 → 18.8/17.7/**17.6**/20.1/18.6 s) selected the
+  hardware-adaptive default applied when `--batch-size` is omitted.
+  Precision recognition re-measured neutral (low 16.4 s) to faster
+  (high 18.0 s, −8.5% vs the deferral baseline).
+- **Lock-contention reliability**: the record batch transaction reads
+  dictionary rows before inserting, so a concurrent commit (the control
+  CLI's DDL/state update) could fail it instantly with
+  `SQLITE_BUSY_SNAPSHOT` ("database is locked" — the busy handler does not
+  apply), surfacing as an intermittent `processing_errors` row in
+  `pause_resume_cancel_then_recovery_scan` under parallel test load
+  (branch before the fix: failing ~2 of 3 full runs; base: 0 of 3).
+  `IMMEDIATE` transactions removed the failure but measured +15..27% on
+  the high-volume corpus (two A/B pairs), so the shipped fix retries the
+  batch on a fresh snapshot (backoff 5..160 ms, only on actual contention):
+  the flaky test went 3/3 green across consecutive runs, and an
+  interleaved A/B on the high corpus showed the wrapper is free
+  (retry 17.5/18.2 s vs bypass 19.8/18.9 s; 0 retries taken when
+  uncontended). Final confirmation scans with the shipped binary:
+  low-end corpus 15.8 s, high-volume corpus 16.2 s.
+- **Integrity rules honored**: canonical forms are dictionary keys only —
+  `field_dictionary.display` keeps the original text, sensitive values stay
+  encrypted verbatim, ambiguous dates (01/02/2024-style) are flagged with
+  recorded alternatives instead of being converted, impossible dates are
+  not classified as timestamps, phone numbers without a `+` country code
+  are never rewritten, and unconfident values remain preserved as
+  `UNKNOWN`/alternatives for later reclassification.

@@ -1,6 +1,7 @@
 mod archive;
 mod db;
 mod export;
+mod hw;
 mod ingest;
 mod pipeline;
 mod recognize;
@@ -91,8 +92,12 @@ struct ScanArgs {
     threads: usize,
     #[clap(long, default_value_t = 0, value_name = "RECORDS_PER_SECOND", help = "Cap aggregate processing speed at N records/second across all workers (0 = unlimited)")]
     rate_limit: usize,
-    #[clap(long, default_value_t = 500, help = "Records per insert transaction")]
-    batch_size: usize,
+    #[clap(
+        long,
+        value_name = "N",
+        help = "Records per insert transaction; omitted = hardware-adaptive (measured: 2000, or 1000 below 2 GiB RAM)"
+    )]
+    batch_size: Option<usize>,
     #[clap(long, default_value_t = 64, help = "Read buffer size in KiB")]
     buffer_kb: usize,
     #[clap(long, default_value_t = 6, help = "DEFLATE level 1..9")]
@@ -346,7 +351,7 @@ fn build_scan_config(a: &ScanArgs, mode: Mode, roots: Vec<PathBuf>) -> ingest::S
     cfg.threads = a.threads;
     cfg.walk.threads = a.threads;
     cfg.rate_limit_per_sec = a.rate_limit;
-    cfg.batch_size = a.batch_size;
+    cfg.batch_size = a.batch_size.unwrap_or_else(|| crate::hw::profile(None).batch_size);
     cfg.buffer_kb = a.buffer_kb;
     cfg.compression_level = a.compression_level.clamp(1, 9);
     cfg.store_secrets = a.store_secrets || !a.no_store_secrets;
@@ -500,6 +505,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
                     return Err(2);
                 }
             }
+            eprintln!("{}", crate::hw::summary_line(crate::hw::profile(Some(&vault))));
             let cfg = build_scan_config(&a, mode, roots);
             let summary = ingest::run_scan(&vault, &cfg).map_err(|e| { eprintln!("error: scan failed: {}", e); 1 })?;
             if summary.files_seen == 0 && !summary.cancelled {
@@ -541,6 +547,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             cfg.mode = mode;
             cfg.progress = !a.quiet;
             cfg.no_source_paths = !a.keep_source_paths;
+            cfg.batch_size = crate::hw::profile(Some(&vault)).batch_size;
             apply_path_policy(&mut cfg);
             cfg.walk.roots = roots;
             let summary = ingest::run_scan(&vault, &cfg).map_err(|e| { eprintln!("error: import failed: {}", e); 1 })?;
@@ -595,6 +602,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             cfg.mode = mode;
             cfg.progress = !a.quiet;
             cfg.no_source_paths = !a.keep_source_paths;
+            cfg.batch_size = crate::hw::profile(Some(&vault)).batch_size;
             apply_path_policy(&mut cfg);
             cfg.threads = a.threads;
             cfg.walk.threads = a.threads;
@@ -652,7 +660,12 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             if a.persist {
                 stats::persist(&vault, &r).map_err(|e| { eprintln!("error: persist failed: {}", e); 1 })?;
             }
-            stats::print_report(&r, a.storage_breakdown || a.json, a.json);
+            stats::print_report(
+                &r,
+                a.storage_breakdown || a.json,
+                a.json,
+                crate::hw::profile(Some(&vault)),
+            );
             Ok(())
         }
         Command::Verify(_a) => {

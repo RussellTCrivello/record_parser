@@ -232,15 +232,65 @@ fn human(n: i64) -> String {
     }
 }
 
-pub fn print_report(r: &StorageReport, breakdown: bool, json: bool) {
+pub fn print_report(
+    r: &StorageReport,
+    breakdown: bool,
+    json: bool,
+    hw: &crate::hw::HardwareProfile,
+) {
     if json {
-        println!(
+        let base = format!(
             "{{\"original_input_bytes\":{},\"unique_content_bytes\":{},\"dedup_saved_bytes\":{},\"compressed_source_bytes\":{},\"database_bytes\":{},\"index_bytes\":{},\"metadata_bytes\":{},\"archive_bytes\":{},\"export_bytes\":{},\"total_managed_bytes\":{},\"net_savings_bytes\":{},\"savings_percentage\":{:.2},\"external_originals_retained_bytes\":{},\"effective_footprint_bytes\":{},\"files\":{},\"unique_files\":{},\"records\":{},\"unique_records\":{}}}",
             r.input_bytes, r.unique_content_bytes, r.dedup_saved_bytes, r.compressed_bytes,
             r.db_bytes, r.index_bytes, (r.db_bytes - r.index_bytes).max(0), r.archive_bytes,
             r.export_bytes, r.total_managed, r.net_savings, r.savings_pct, r.input_bytes,
             r.effective_footprint, r.files, r.unique_files, r.records, r.unique_records
         );
+        let gpus = hw
+            .gpus
+            .iter()
+            .map(|g| {
+                format!(
+                    "{{\"name\":\"{}\",\"vram_mib\":{}}}",
+                    crate::util::json_escape(&g.name),
+                    match g.vram_mib {
+                        Some(v) => v.to_string(),
+                        None => "null".into(),
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let hw_obj = format!(
+            "\"hardware\":{{\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":\"{}\",\"cores\":{},\"physical_cores\":{},\"ram_bytes\":{},\"storage\":\"{}\",\"gpus\":[{}],\"gpu_policy\":\"{}\",\"tier\":\"{}\",\"strategy\":{{\"threads\":{},\"batch_size\":{},\"queue_capacity\":{},\"buffer_kb\":{},\"cache_kib\":{}}},\"hash_mib_s\":{}}}",
+            crate::util::json_escape(&hw.os),
+            crate::util::json_escape(&hw.arch),
+            crate::util::json_escape(&hw.cpu_model),
+            hw.cores,
+            match hw.physical_cores {
+                Some(v) => v.to_string(),
+                None => "null".into(),
+            },
+            hw.ram_bytes,
+            crate::util::json_escape(&hw.storage),
+            gpus,
+            crate::util::json_escape(&hw.gpu_policy),
+            hw.tier,
+            hw.threads,
+            hw.batch_size,
+            hw.queue_capacity,
+            hw.buffer_kb,
+            hw.cache_kib,
+            hw.hash_mib_s
+        );
+        // One document: drop the base object's closing brace, append the
+        // hardware member, re-close.
+        let mut merged = base;
+        merged.pop();
+        merged.push(',');
+        merged.push_str(&hw_obj);
+        merged.push('}');
+        println!("{merged}");
         return;
     }
     println!("Storage breakdown (measured, not estimated)");
@@ -284,4 +334,35 @@ pub fn print_report(r: &StorageReport, breakdown: bool, json: bool) {
             }
         }
     }
+    println!();
+    println!("Hardware (detected, cached 24h in meta)");
+    println!(
+        "  Machine tier                  : {} ({} logical{} threads)",
+        hw.tier,
+        hw.cores,
+        hw.physical_cores
+            .map(|n| format!(", {n} physical"))
+            .unwrap_or_default()
+    );
+    println!("  CPU / RAM / storage           : {} | {:.1} GiB | {}", hw.cpu_model, hw.ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0), hw.storage);
+    let gpu = if hw.gpus.is_empty() {
+        "none".to_string()
+    } else {
+        hw.gpus
+            .iter()
+            .map(|g| match g.vram_mib {
+                Some(v) => format!("{} ({} MiB)", g.name, v),
+                None => g.name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    println!("  GPU                          : {}", gpu);
+    println!("  GPU policy                   : {}", hw.gpu_policy);
+    println!(
+        "  Execution strategy            : threads={} batch={} queue={} buffer={} KiB cache={} KiB | hash {} MiB/s",
+        // Display magnitude only: the stored value follows SQLite's
+        // negative-KiB PRAGMA convention.
+        hw.threads, hw.batch_size, hw.queue_capacity, hw.buffer_kb, hw.cache_kib.abs(), hw.hash_mib_s
+    );
 }

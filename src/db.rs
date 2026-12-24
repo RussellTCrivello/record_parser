@@ -107,18 +107,46 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 /// Table rebuilds in migrate_v4 drop the rebuilt table (and its indexes),
 /// so init_schema re-creates this set on every open. IF NOT EXISTS makes it
 /// a no-op for databases that already have the indexes.
-fn ensure_indexes(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_ri_source ON record_index(source_id);
+/// The four per-record indexes on `record_index`. Every record INSERT
+/// maintains all four (B-tree pages + WAL amplification), which measures
+/// as roughly half of total scan wall time. Scans therefore drop them for
+/// the bulk load and rebuild them before finishing — see
+/// `ingest::ScanIndexes`. Everything else (dictionary, file, archive,
+/// error indexes) is small or per-file and stays.
+const RECORD_INDEXES: &str = "CREATE INDEX IF NOT EXISTS idx_ri_source ON record_index(source_id);
          CREATE INDEX IF NOT EXISTS idx_ri_exact ON record_index(exact_fp);
          CREATE INDEX IF NOT EXISTS idx_ri_norm ON record_index(norm_fp);
-         CREATE INDEX IF NOT EXISTS idx_ri_class ON record_index(class_id);
+         CREATE INDEX IF NOT EXISTS idx_ri_class ON record_index(class_id);";
+
+/// Drop the per-record indexes before a bulk load (write path only; the
+/// rows themselves are untouched). Idempotent.
+pub fn drop_record_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_ri_source;
+         DROP INDEX IF EXISTS idx_ri_exact;
+         DROP INDEX IF EXISTS idx_ri_norm;
+         DROP INDEX IF EXISTS idx_ri_class;",
+    )?;
+    Ok(())
+}
+
+/// Rebuild the per-record indexes if they are missing (after a deferred
+/// scan, or an interrupted one whose guard never ran). Idempotent.
+pub fn ensure_record_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(RECORD_INDEXES)?;
+    Ok(())
+}
+
+fn ensure_indexes(conn: &Connection) -> Result<()> {
+    let record_indexes = RECORD_INDEXES.replace('\n', " ");
+    conn.execute_batch(&format!(
+        "{record_indexes}
          CREATE INDEX IF NOT EXISTS idx_cd_classification ON classification_dictionary(classification);
          CREATE INDEX IF NOT EXISTS idx_sf_fingerprint ON source_files(fingerprint);
          CREATE INDEX IF NOT EXISTS idx_co_fingerprint ON content_objects(fingerprint);
          CREATE INDEX IF NOT EXISTS idx_ab_content ON archive_blocks(content_id, ordinal);
          CREATE INDEX IF NOT EXISTS idx_pe_job ON processing_errors(job_id);",
-    )?;
+    ))?;
     Ok(())
 }
 

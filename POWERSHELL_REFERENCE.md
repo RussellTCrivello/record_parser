@@ -60,7 +60,6 @@ command list) and [COMMAND_REFERENCE.md](COMMAND_REFERENCE.md) (verbatim
     --follow-links `
     --max-depth 64 `
     --threads 0 `
-    --batch-size 500 `
     --buffer-kb 64 `
     --compression-level 6 `
     --max-line-bytes 1048576 `
@@ -93,7 +92,7 @@ command list) and [COMMAND_REFERENCE.md](COMMAND_REFERENCE.md) (verbatim
 | `--max-depth <N>` | `64` | Maximum directory depth below each root. |
 | `--threads <N>` (alias `--workers`, short `-j`) | `0` | Number of files processed simultaneously. `0` = all CPU cores (fallback 4 if the core count is unavailable; explicit values clamped to at most 1024). |
 | `--rate-limit <RECORDS_PER_SECOND>` | `0` | Aggregate processing-speed cap across all workers in records/second; `0` = unlimited. Pause and cancel stay responsive while throttled. |
-| `--batch-size <N>` | `500` | Records per insert transaction. Larger batches are faster but update progress/control checkpoints less often. |
+| `--batch-size <N>` | *hardware-adaptive* (measured: `2000`, or `1000` below 2 GiB RAM) | Records per insert transaction. Omitting the flag lets the hardware profile pick the measured sweet spot; larger batches are faster but update progress/control checkpoints less often. |
 | `--buffer-kb <N>` | `64` | Line-reader buffer size in KiB, per worker file handle. |
 | `--compression-level <N>` | `6` | DEFLATE level 1–9 (out-of-range values clamped) for archive payload blocks in `archive`/`hybrid` modes. |
 | `--store-secrets` | *(on by default)* | Retain sensitive values exactly, encrypted at rest. The default behaviour; the flag exists for explicitness. |
@@ -308,8 +307,8 @@ files, failed encrypted fields, or failed field references); otherwise 0.
 | `--vault <PATH>` | see *Global options* | Vault directory for this command. |
 | `--help`, `-h` | — | Print this command's help and exit 0. |
 
-All other scan settings use their defaults (batch 500, buffer 64 KiB,
-compression 6, queue 128, secrets retained, no rate limit). `resume`
+All other scan settings use their defaults (batch hardware-adaptive, buffer
+64 KiB, compression 6, queue 128, secrets retained, no rate limit). `resume`
 collects the roots of all unfinished jobs and runs a normal scan over them;
 with nothing pending it simply completes with zeroes (there is no
 zero-files exit-2 rule). Every other parameter uses the `scan` default.
@@ -570,8 +569,8 @@ skipped silently. Prints `reclassified <N> record(s)`.
 | `--vault <PATH>` | see *Global options* | Vault directory for this command; created if missing. |
 | `--help`, `-h` | — | Print this command's help and exit 0. |
 
-All other settings use `scan` defaults (workers = all cores, batch 500,
-queue 128, secrets retained, no rate limit, no retries). Zero matched files
+All other settings use `scan` defaults (workers = all cores, batch
+hardware-adaptive, queue 128, secrets retained, no rate limit, no retries). Zero matched files
 exits 2 unless cancelled. Job rows are recorded with `kind = scan`.
 
 ---

@@ -111,6 +111,7 @@ pub struct Patterns {
     pub url_bare_unicode: Regex,
     pub ipv6_span: Regex,
     pub email: Regex,
+    pub email_unicode: Regex,
     pub domain: Regex,
     pub domain_unicode: Regex,
     pub bracket: Regex,
@@ -134,7 +135,7 @@ impl Patterns {
     pub fn new() -> Result<Patterns> {
         let host_ascii = r"(?:\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})";
         let host_unicode = r"(?:\[[0-9A-Fa-f:.]+\]|(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+\p{L}{2,}|\d{1,3}(?:\.\d{1,3}){3})";
-        let tail = r#"(?:/[^\s,;|"'\\:=]*)?(?:\?[^\s,;|"'\\:=]*)?"#;
+        let tail = r#"(?:/[^\s,;|"'\\:=?]*)?(?:\?[^\s,;|"'\\]*)?"#;
         Ok(Patterns {
             url_scheme: Regex::new(&format!(r"(?:[A-Za-z][A-Za-z0-9+.\-]*://|www\.){}(?::\d{{1,5}})?{}", host_ascii, tail))?,
             url_bare: Regex::new(&format!(r"{}{}", host_ascii, tail))?,
@@ -142,13 +143,16 @@ impl Patterns {
             url_bare_unicode: Regex::new(&format!(r"{}{}", host_unicode, tail))?,
             ipv6_span: Regex::new(r"(?:[0-9A-Fa-f]{1,4}:){2,}[0-9A-Fa-f:.]*")?,
             email: Regex::new(r"^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$")?,
+            email_unicode: Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")?,
             domain: Regex::new(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$")?,
             domain_unicode: Regex::new(r"^(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+\p{L}{2,}$")?,
             bracket: Regex::new(r"\[[^\]]*\]")?,
             port_colon: Regex::new(r":\d{1,5}(?:\D|$)")?,
             ipv4: Regex::new(r"^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$")?,
             ipv6_literal: Regex::new(r"^\[?([0-9A-Fa-f:.]+)\]?(?::(\d{1,5}))?$")?,
-            phone: Regex::new(r"^\+?[0-9][0-9\-\s().]{6,24}$")?,
+            phone: Regex::new(
+                r"(?i)^\+?\(?[0-9][0-9\-\s().]{6,30}(?:\s*(?:x|ext\.?|extension|#)\s*\d{1,6})?$",
+            )?,
             digits: Regex::new(r"^\d{1,19}$")?,
             iso_ts: Regex::new(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}.*)?$")?,
             jwt: Regex::new(r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")?,
@@ -171,6 +175,8 @@ pub const KNOWN_LABELS: &[&str] = &[
     "session", "session_id", "cookie", "port", "phone", "status", "method", "auth_method",
     "source", "source_id", "created", "expires", "expiry", "timestamp", "service", "app",
     "protocol", "path", "endpoint", "note", "metadata",
+    "name", "full_name", "first_name", "last_name", "surname", "display_name",
+    "customer", "contact", "applicant",
 ];
 
 const PASSWORD_LABELS: &[&str] = &["pass", "password", "pwd", "passwd", "secret", "credential"];
@@ -179,6 +185,10 @@ const TIME_LABELS: &[&str] = &["created", "expires", "expiry", "timestamp", "dat
 const META_LABELS: &[&str] = &[
     "status", "method", "auth_method", "source", "service", "app", "protocol", "note",
     "metadata", "path", "endpoint", "account",
+];
+const NAME_LABELS: &[&str] = &[
+    "name", "full_name", "fullname", "first_name", "firstname", "last_name", "lastname",
+    "surname", "display_name", "customer", "contact", "applicant",
 ];
 
 #[derive(Clone, Debug)]
@@ -280,6 +290,43 @@ fn protected_mask(raw: &str, p: &Patterns) -> Vec<bool> {
     }
     if raw.contains(':') {
         for m in p.ipv6_span.find_iter(raw) {
+            for k in m.start()..m.end() {
+                mask[k] = true;
+            }
+        }
+    }
+    // Timestamps must survive delimiter detection: ':' and '/' are
+    // otherwise high-value splitters that shatter ISO/CLF/date values.
+    if raw.contains('-') {
+        for m in iso_span().find_iter(raw) {
+            for k in m.start()..m.end() {
+                mask[k] = true;
+            }
+        }
+    }
+    if raw.contains('/') {
+        for m in slash_span().find_iter(raw) {
+            for k in m.start()..m.end() {
+                mask[k] = true;
+            }
+        }
+        if raw.contains(':') {
+            for m in clf_span().find_iter(raw) {
+                for k in m.start()..m.end() {
+                    mask[k] = true;
+                }
+            }
+        }
+    }
+    if raw.contains('-') {
+        for m in uuid_span().find_iter(raw) {
+            for k in m.start()..m.end() {
+                mask[k] = true;
+            }
+        }
+    }
+    if raw.bytes().any(|b| b.is_ascii_digit()) {
+        for m in phone_span().find_iter(raw) {
             for k in m.start()..m.end() {
                 mask[k] = true;
             }
@@ -747,7 +794,7 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
         if PASSWORD_LABELS.contains(&l.as_str()) {
             out.push(cand(Cat::Password, 950, "explicit_label"));
         } else if l == "email" || l == "mail" {
-            if p.email.is_match(v) { out.push(cand(Cat::Email, 960, "explicit_label")); }
+            if is_email_like(v, p) { out.push(cand(Cat::Email, 960, "explicit_label")); }
         } else if l == "port" {
             if is_digits_fast(v, p) { out.push(cand(Cat::Port, 950, "explicit_label")); }
         } else if ID_LABELS.contains(&l.as_str()) {
@@ -760,6 +807,10 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
             out.push(cand(Cat::PasswordHash, 900, "explicit_label"));
         } else if TIME_LABELS.contains(&l.as_str()) {
             out.push(cand(Cat::Timestamp, 800, "explicit_label"));
+        } else if NAME_LABELS.contains(&l.as_str()) {
+            let mut c = cand(Cat::Metadata, 860, "name_label");
+            c.alternatives.push((Cat::Username, 300));
+            out.push(c);
         } else if META_LABELS.contains(&l.as_str()) {
             out.push(cand(Cat::Metadata, 780, "explicit_label"));
         } else if l == "url" || l == "uri" || l == "website" {
@@ -787,7 +838,7 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
             }
         }
     }
-    if v.contains('@') && p.email.is_match(v) {
+    if v.contains('@') && is_email_like(v, p) {
         let mut c = cand(Cat::Email, 980, "email_regex");
         c.alternatives.push((Cat::Username, 350));
         out.push(c);
@@ -810,15 +861,26 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
     let has_path = v.contains('/');
     if has_scheme || has_path {
         if let Some(host) = extract_host(v) {
-            let mut c = cand(Cat::Url, if has_scheme { 940 } else { 780 }, "url_parse");
-            c.alternatives.push((Cat::Domain, 400));
-            out.push(c);
+            // A host must look like one: dotted name, bracketed IPv6, or
+            // an explicit scheme (http://localhost/...). Keeps slash
+            // dates like 01/02/2024 from reading as URLs.
+            if has_scheme || host.contains('.') || host.starts_with('[') {
+                let mut c = cand(Cat::Url, if has_scheme { 940 } else { 780 }, "url_parse");
+                c.alternatives.push((Cat::Domain, 400));
+                out.push(c);
+            }
             let _ = host;
         }
     }
-    if v.len() >= 10 && v.contains('-') && p.iso_ts.is_match(v) {
+    if v.len() >= 10 && v.contains('-') && p.iso_ts.is_match(v) && parse_timestamp_any(v).is_some() {
         let mut c = cand(Cat::Timestamp, 900, "iso8601");
         c.alternatives.push((Cat::Metadata, 200));
+        out.push(c);
+    }
+    // Additional date formats: day-first vs month-first is only accepted
+    // when the numbers disambiguate it; otherwise the value is marked
+    // ambiguous and never converted (accuracy over guessing).
+    if let Some(c) = date_candidate(v, p) {
         out.push(c);
     }
     if is_digits_fast(v, p) {
@@ -831,7 +893,12 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
             out.push(port);
             alts.push((Cat::Port, 440));
         }
-        if v.len() == 10 || v.len() == 13 {
+        let epoch_ok = match (v.len(), v.parse::<i64>()) {
+            (10, Ok(s)) => (1_000_000_000..=4_102_444_800).contains(&s),
+            (13, Ok(ms)) => (1_000_000_000_000..=4_102_444_800_000).contains(&ms),
+            _ => false,
+        };
+        if epoch_ok {
             let mut ts = cand(Cat::Timestamp, 300, "epoch_shape");
             ts.alternatives = vec![(Cat::NumericalId, 520)];
             out.push(ts);
@@ -869,12 +936,24 @@ fn basic_candidates(value: &str, label: Option<&str>, p: &Patterns) -> Vec<Candi
         c.alternatives = vec![(Cat::PasswordHash, 300), (Cat::Password, 250)];
         out.push(c);
     }
-    if v.len() >= 7 && v.as_bytes().first().map(|b| b.is_ascii_digit() || *b == b'+').unwrap_or(false) && p.phone.is_match(v) && v.chars().any(|c| "-+ ().".contains(c)) {
+    if v.len() >= 7
+        && v.as_bytes()
+            .first()
+            .map(|b| b.is_ascii_digit() || *b == b'+' || *b == b'(')
+            .unwrap_or(false)
+        && p.phone.is_match(v)
+        && v.chars().any(|c| "-+ ()xX#".contains(c))
+    {
         let mut c = cand(Cat::Phone, 850, "phone_shape");
         c.alternatives.push((Cat::NumericalId, 250));
         out.push(c);
     }
-    if is_ident_fast(v) && !is_digits_fast(v, p) {
+    if uuid_shape(v).is_some() {
+        let mut c = cand(Cat::AccountId, 930, "uuid_shape");
+        c.alternatives.push((Cat::Metadata, 200));
+        out.push(c);
+    }
+    if is_ident_fast(v) && !is_digits_fast(v, p) && uuid_shape(v).is_none() {
         let conf = match lab.as_deref() {
             Some("user") | Some("username") | Some("login") | Some("account") => 920,
             _ => 500,
@@ -919,11 +998,717 @@ fn is_ident_fast(v: &str) -> bool {
 
 fn valid_ipv4(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                // Reject octal-looking forms ("010") that some parsers
+                // reinterpret; a leading zero is only valid alone ("0").
+                && (p.len() == 1 || !p.starts_with('0'))
+                && p.parse::<u8>().is_ok()
+        })
+}
+
+fn canonical_ipv4(s: &str) -> String {
+    s.split('.')
+        .map(|p| {
+            p.parse::<u8>()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| p.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Strict IPv6 parse (RFC 4291): at most one `::`, 1-4 hex digits per
+/// group, optional IPv4 tail for the low 32 bits. Zone ids (`%eth0`)
+/// are rejected here and kept verbatim by the normalizer.
+fn parse_ipv6(s: &str) -> Option<[u16; 8]> {
+    if s.is_empty() || s.contains('%') {
+        return None;
+    }
+    let (head, tail) = match s.split_once("::") {
+        Some((h, t)) => {
+            if t.contains("::") {
+                return None;
+            }
+            (h, Some(t))
+        }
+        None => (s, None),
+    };
+    let parse_groups = |part: &str| -> Option<Vec<u16>> {
+        if part.is_empty() {
+            return Some(Vec::new());
+        }
+        let segs: Vec<&str> = part.split(':').collect();
+        let mut out = Vec::with_capacity(segs.len());
+        for (i, seg) in segs.iter().enumerate() {
+            if seg.contains('.') {
+                // IPv4 tail: only valid as the final segment overall.
+                if i + 1 != segs.len() || !valid_ipv4(seg) {
+                    return None;
+                }
+                let mut high = 0u16;
+                let mut low = 0u16;
+                for (j, oct) in seg.split('.').enumerate() {
+                    let n = oct.parse::<u16>().ok()?;
+                    if j < 2 {
+                        high = (high << 8) | n;
+                    } else {
+                        low = (low << 8) | n;
+                    }
+                }
+                out.push(high);
+                out.push(low);
+            } else {
+                if seg.is_empty() || seg.len() > 4 {
+                    return None;
+                }
+                out.push(u16::from_str_radix(seg, 16).ok()?);
+            }
+        }
+        Some(out)
+    };
+    let h = parse_groups(head)?;
+    let t = match tail {
+        Some(x) => parse_groups(x)?,
+        None => Vec::new(),
+    };
+    let mut g = [0u16; 8];
+    if tail.is_none() {
+        if h.len() != 8 {
+            return None;
+        }
+        g.copy_from_slice(&h);
+    } else {
+        let fill = 8usize.checked_sub(h.len() + t.len())?;
+        if fill < 1 {
+            return None; // `::` must compress at least one group
+        }
+        for (i, v) in h.iter().enumerate() {
+            g[i] = *v;
+        }
+        for (i, v) in t.iter().enumerate() {
+            g[8 - t.len() + i] = *v;
+        }
+    }
+    Some(g)
 }
 
 fn valid_ipv6(s: &str) -> bool {
-    s.contains(':') && s.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+    parse_ipv6(s).is_some()
+}
+
+/// RFC 5952 canonical form: lowercase, no leading zeros, longest zero
+/// run replaced by `::` (leftmost on ties).
+fn canonical_ipv6(s: &str) -> Option<String> {
+    let g = parse_ipv6(s)?;
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < 8 {
+        if g[i] == 0 {
+            let start = i;
+            while i < 8 && g[i] == 0 {
+                i += 1;
+            }
+            let len = i - start;
+            if len >= 2 && best.map(|(_, bl)| len > bl).unwrap_or(true) {
+                best = Some((start, len));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let hx = |x: u16| format!("{:x}", x);
+    Some(match best {
+        Some((s0, l0)) => {
+            let left: Vec<String> = g[..s0].iter().map(|&x| hx(x)).collect();
+            let right: Vec<String> = g[s0 + l0..].iter().map(|&x| hx(x)).collect();
+            if left.is_empty() && right.is_empty() {
+                "::".to_string()
+            } else if left.is_empty() {
+                format!("::{}", right.join(":"))
+            } else if right.is_empty() {
+                format!("{}::", left.join(":"))
+            } else {
+                format!("{}::{}", left.join(":"), right.join(":"))
+            }
+        }
+        None => g.iter().map(|&x| hx(x)).collect::<Vec<_>>().join(":"),
+    })
+}
+
+/// UUID shape: 8-4-4-4-12 hex with optional `urn:uuid:` prefix or
+/// braces. Returns the canonical lowercase form.
+fn uuid_shape(v: &str) -> Option<String> {
+    let s = v
+        .strip_prefix("urn:uuid:")
+        .or_else(|| v.strip_prefix("URN:UUID:"))
+        .unwrap_or(v);
+    let s = s
+        .strip_prefix('{')
+        .and_then(|x| x.strip_suffix('}'))
+        .unwrap_or(s);
+    if s.len() != 36 {
+        return None;
+    }
+    for (i, c) in s.char_indices() {
+        let is_sep = matches!(i, 8 | 13 | 18 | 23);
+        if is_sep {
+            if c != '-' {
+                return None;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    Some(s.to_ascii_lowercase())
+}
+
+/// Email shape: ASCII or IDN domain, plus dot-atom local-part rules
+/// (RFC 5321): no leading/trailing/consecutive dots outside quotes, no
+/// empty or edge-hyphen domain labels.
+fn is_email_like(v: &str, p: &Patterns) -> bool {
+    let shape = if v.is_ascii() {
+        p.email.is_match(v)
+    } else {
+        p.email_unicode.is_match(v)
+    };
+    if !shape {
+        return false;
+    }
+    let at = match v.rfind('@') {
+        Some(i) => i,
+        None => return false,
+    };
+    let (local, domain) = (&v[..at], &v[at + 1..]);
+    if local.starts_with('"') {
+        if !local.ends_with('"') || local.len() < 3 {
+            return false;
+        }
+    } else if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return false;
+    }
+    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+        return false;
+    }
+    domain
+        .split('.')
+        .all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'))
+}
+
+// ---------------------------------------------------- registrable domain
+
+/// Public multi-label suffixes (practical subset of the Public Suffix
+/// List — the full list is data we deliberately do not ship). Anything
+/// not listed falls back to the last two labels.
+const MULTI_LABEL_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "lg.jp",
+    "com.br", "net.br", "org.br", "gov.br",
+    "com.mx", "net.mx", "org.mx", "gob.mx",
+    "com.ar", "net.ar", "org.ar", "gob.ar",
+    "co.nz", "net.nz", "org.nz", "govt.nz",
+    "co.za", "net.za", "org.za", "gov.za",
+    "com.tr", "net.tr", "org.tr", "gov.tr",
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+    "com.hk", "net.hk", "org.hk", "gov.hk",
+    "com.sg", "net.sg", "org.sg", "gov.sg",
+    "com.tw", "net.tw", "org.tw", "gov.tw",
+    "co.kr", "or.kr", "ne.kr", "re.kr", "go.kr",
+    "co.in", "firm.in", "net.in", "org.in", "gen.in", "ind.in",
+    "com.pl", "net.pl", "org.pl", "gov.pl",
+    "com.ua", "net.ua", "org.ua", "gov.ua",
+    "co.il", "org.il", "net.il", "gov.il",
+    "com.ru", "net.ru", "org.ru",
+    "com.es", "net.es", "org.es", "gob.es",
+    "com.pt", "net.pt", "org.pt", "gov.pt",
+    "com.gr", "net.gr", "org.gr", "gov.gr",
+    "com.sa", "net.sa", "org.sa", "gov.sa",
+    "com.eg", "net.eg", "org.eg", "gov.eg",
+    "com.ng", "net.ng", "org.ng", "gov.ng",
+    "com.pk", "net.pk", "org.pk", "gov.pk",
+    "com.bd", "net.bd", "org.bd",
+    "co.id", "or.id", "net.id", "web.id",
+    "com.my", "net.my", "org.my", "gov.my",
+    "com.ph", "net.ph", "org.ph", "gov.ph",
+    "com.vn", "net.vn", "org.vn", "gov.vn",
+    "com.th", "net.th", "org.th", "go.th",
+    "com.tw", "org.tw",
+];
+
+/// Registrable domain (eTLD+1): `login.api.example.co.uk` ->
+/// `example.co.uk`. IP literals and single-label hosts pass through
+/// lowercased. Trailing dots are dropped.
+fn registrable_domain(host: &str) -> String {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return h;
+    }
+    let labels: Vec<&str> = h.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".");
+    }
+    let n = labels.len();
+    let last2 = format!("{}.{}", labels[n - 2], labels[n - 1]);
+    if MULTI_LABEL_SUFFIXES.contains(&last2.as_str()) {
+        return labels[n - 3..].join(".");
+    }
+    if n >= 4 {
+        let last3 = format!("{}.{}", labels[n - 3], last2);
+        if MULTI_LABEL_SUFFIXES.contains(&last3.as_str()) {
+            return labels[n - 4..].join(".");
+        }
+    }
+    labels[n - 2..].join(".")
+}
+
+// ------------------------------------------------------------ timestamps
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ambiguity {
+    Unambiguous,
+    /// 01/02/2024 could be Jan 2 or Feb 1 — never guess.
+    DmyMdy,
+}
+
+#[derive(Clone, Copy)]
+struct TsParts {
+    y: i32,
+    mo: u32,
+    d: u32,
+    h: u32,
+    mi: u32,
+    s: u32,
+    /// `Some(offset_minutes)` when the source carried a zone; `None`
+    /// means naive local time (never converted — no zone is invented).
+    offset_min: Option<i32>,
+    has_time: bool,
+}
+
+fn is_leap(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in_month(y: i32, mo: u32) -> u32 {
+    match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn valid_date(y: i32, mo: u32, d: u32) -> bool {
+    (1..=9999).contains(&y) && (1..=12).contains(&mo) && d >= 1 && d <= days_in_month(y, mo)
+}
+
+// Howard Hinnant's civil calendar algorithms (public domain).
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (i64::from(m) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe as i64 * 365 + yoe as i64 / 4 - yoe as i64 / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    ((if m <= 2 { y + 1 } else { y }) as i32, m, d)
+}
+
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+fn month_from_name(s: &str) -> Option<u32> {
+    MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(s))
+        .map(|i| i as u32 + 1)
+}
+
+/// Parse `±HHMM` / `±HH:MM` / `Z` zone suffixes into minutes.
+fn parse_offset(s: &str) -> Option<i32> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let sign = match s.as_bytes()[0] {
+        b'+' => 1i32,
+        b'-' => -1,
+        _ => return None,
+    };
+    let rest = &s[1..];
+    let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() != 4 {
+        return None;
+    }
+    let hh: i32 = digits[..2].parse().ok()?;
+    let mm: i32 = digits[2..].parse().ok()?;
+    if hh > 14 || mm > 59 {
+        return None;
+    }
+    Some(sign * (hh * 60 + mm))
+}
+
+/// Full timestamp parse covering ISO-8601, epoch seconds/millis,
+/// day-first/month-first dates (with ambiguity), year-first slashes and
+/// Apache/CLF log times. `None` means "not a trustworthy timestamp".
+fn parse_timestamp_any(v: &str) -> Option<(TsParts, Ambiguity)> {
+    let v = v.trim();
+
+    // Epoch seconds / milliseconds.
+    if v.bytes().all(|b| b.is_ascii_digit()) {
+        let n: i64 = v.parse().ok()?;
+        let secs = match v.len() {
+            10 => n,
+            13 => n / 1000,
+            _ => return None,
+        };
+        if !(1_000_000_000..=4_102_444_800).contains(&secs) {
+            return None;
+        }
+        let days = secs.div_euclid(86400);
+        let rem = secs.rem_euclid(86400);
+        let (y, mo, d) = civil_from_days(days);
+        return Some((
+            TsParts {
+                y,
+                mo,
+                d,
+                h: (rem / 3600) as u32,
+                mi: ((rem % 3600) / 60) as u32,
+                s: (rem % 60) as u32,
+                offset_min: Some(0),
+                has_time: true,
+            },
+            Ambiguity::Unambiguous,
+        ));
+    }
+
+    // ISO-8601: YYYY-MM-DD[(T| )HH:MM:SS[.frac][ zone]].
+    if v.len() >= 10 && v.as_bytes()[4] == b'-' && v.as_bytes()[7] == b'-' {
+        let y: i32 = v[..4].parse().ok()?;
+        let mo: u32 = v[5..7].parse().ok()?;
+        let d: u32 = v[8..10].parse().ok()?;
+        if !valid_date(y, mo, d) {
+            return None;
+        }
+        let rest = v[10..].trim_start_matches(['T', 't', ' ']);
+        if rest.is_empty() {
+            return Some((
+                TsParts { y, mo, d, h: 0, mi: 0, s: 0, offset_min: None, has_time: false },
+                Ambiguity::Unambiguous,
+            ));
+        }
+        let (time_part, zone) = split_zone(rest);
+        let hm: Vec<&str> = time_part.split(':').collect();
+        if hm.len() < 2 {
+            return None;
+        }
+        let h: u32 = hm[0].parse().ok()?;
+        let mi: u32 = hm[1].parse().ok()?;
+        let s: u32 = hm
+            .get(2)
+            .map(|x| x.split('.').next().unwrap_or("0").parse().unwrap_or(0))
+            .unwrap_or(0);
+        if h > 23 || mi > 59 || s > 60 {
+            return None;
+        }
+        return Some((
+            TsParts { y, mo, d, h, mi, s, offset_min: parse_offset(zone), has_time: true },
+            Ambiguity::Unambiguous,
+        ));
+    }
+
+    // Apache/CLF: 17/Oct/2024:08:12:34 +0200.
+    if let Some(c) = clf_re().captures(v) {
+        let d: u32 = c[1].parse().ok()?;
+        let mo = month_from_name(&c[2])?;
+        let y: i32 = c[3].parse().ok()?;
+        let (h, mi, s) = (c[4].parse().ok()?, c[5].parse().ok()?, c[6].parse().ok()?);
+        if !valid_date(y, mo, d) || h > 23 || mi > 59 || s > 60 {
+            return None;
+        }
+        return Some((
+            TsParts { y, mo, d, h, mi, s, offset_min: parse_offset(&c[7]), has_time: true },
+            Ambiguity::Unambiguous,
+        ));
+    }
+
+    // Year-first slashes: 2024/10/17[ 08:12:34[ zone]].
+    if let Some(c) = ymd_re().captures(v) {
+        let (y, mo, d) = (c[1].parse().ok()?, c[2].parse().ok()?, c[3].parse().ok()?);
+        if !valid_date(y, mo, d) {
+            return None;
+        }
+        return finish_slash_date(y, mo, d, c.get(4).map(|m| m.as_str()), Ambiguity::Unambiguous);
+    }
+
+    // Day-first / month-first: DD/MM/YYYY or MM/DD/YYYY.
+    if let Some(c) = dm_re().captures(v) {
+        let a: u32 = c[1].parse().ok()?;
+        let b: u32 = c[2].parse().ok()?;
+        let y: i32 = c[3].parse().ok()?;
+        let (day, mon, amb) = if a > 12 && b <= 12 {
+            (a, b, Ambiguity::Unambiguous) // must be day-first
+        } else if b > 12 && a <= 12 {
+            (b, a, Ambiguity::Unambiguous) // must be month-first
+        } else if a > 12 && b > 12 {
+            return None; // impossible
+        } else if a == b {
+            (a, b, Ambiguity::Unambiguous) // 01/01 — same either way
+        } else {
+            (a, b, Ambiguity::DmyMdy) // both plausible: do not guess
+        };
+        if amb == Ambiguity::DmyMdy {
+            // Still validate that BOTH readings are legal dates; if only
+            // one is, it becomes unambiguous below.
+            let dmy_ok = valid_date(y, a, b);
+            let mdy_ok = valid_date(y, b, a);
+            if dmy_ok && !mdy_ok {
+                return finish_slash_date(y, b, a, c.get(4).map(|m| m.as_str()), Ambiguity::Unambiguous);
+            }
+            if !dmy_ok && mdy_ok {
+                return finish_slash_date(y, a, b, c.get(4).map(|m| m.as_str()), Ambiguity::Unambiguous);
+            }
+            if !dmy_ok && !mdy_ok {
+                return None;
+            }
+            return finish_slash_date(y, a, b, c.get(4).map(|m| m.as_str()), Ambiguity::DmyMdy);
+        }
+        if !valid_date(y, mon, day) {
+            return None;
+        }
+        return finish_slash_date(y, mon, day, c.get(4).map(|m| m.as_str()), amb);
+    }
+
+    None
+}
+
+fn finish_slash_date(
+    y: i32,
+    mo: u32,
+    d: u32,
+    tail: Option<&str>,
+    amb: Ambiguity,
+) -> Option<(TsParts, Ambiguity)> {
+    if !valid_date(y, mo, d) {
+        return None;
+    }
+    let tail = tail.unwrap_or("").trim();
+    if tail.is_empty() {
+        return Some((
+            TsParts { y, mo, d, h: 0, mi: 0, s: 0, offset_min: None, has_time: false },
+            amb,
+        ));
+    }
+    let (time_part, zone) = split_zone(tail);
+    let hm: Vec<&str> = time_part.split(':').collect();
+    if hm.len() < 2 {
+        return None;
+    }
+    let h: u32 = hm[0].parse().ok()?;
+    let mi: u32 = hm[1].parse().ok()?;
+    let s: u32 = hm
+        .get(2)
+        .map(|x| x.split('.').next().unwrap_or("0").parse().unwrap_or(0))
+        .unwrap_or(0);
+    if h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    Some((
+        TsParts { y, mo, d, h, mi, s, offset_min: parse_offset(zone), has_time: true },
+        amb,
+    ))
+}
+
+/// Split a trailing zone (`Z`, `+0200`, `+02:00`) off a time tail.
+fn split_zone(rest: &str) -> (&str, &str) {
+    let rest = rest.trim();
+    if let Some(i) = rest.rfind(['+', '-']) {
+        if i > 0 {
+            let (t, z) = rest.split_at(i);
+            return (t, z);
+        }
+    }
+    if rest.len() >= 1 && (rest.ends_with('z') || rest.ends_with('Z')) {
+        let t = &rest[..rest.len() - 1];
+        if !t.is_empty() {
+            return (t, "Z");
+        }
+    }
+    (rest, "")
+}
+
+/// Canonical text for a parsed timestamp. Offsets convert to UTC (`Z`);
+/// naive values are reformatted but never assigned a zone.
+fn canonical_timestamp(v: &str) -> Option<String> {
+    let (ts, amb) = parse_timestamp_any(v)?;
+    if amb == Ambiguity::DmyMdy {
+        return None;
+    }
+    if let Some(off) = ts.offset_min {
+        let total = days_from_civil(ts.y, ts.mo, ts.d) * 86400
+            + i64::from(ts.h) * 3600
+            + i64::from(ts.mi) * 60
+            + i64::from(ts.s)
+            - i64::from(off) * 60;
+        let days = total.div_euclid(86400);
+        let rem = total.rem_euclid(86400);
+        let (y, mo, d) = civil_from_days(days);
+        return Some(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            y,
+            mo,
+            d,
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        ));
+    }
+    if ts.has_time {
+        Some(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            ts.y, ts.mo, ts.d, ts.h, ts.mi, ts.s
+        ))
+    } else {
+        Some(format!("{:04}-{:02}-{:02}", ts.y, ts.mo, ts.d))
+    }
+}
+
+/// Candidate for the slash/CLF date formats. Ambiguous day/month order
+/// yields a low-confidence `date_ambiguous` candidate (flagged, never
+/// converted) rather than a guess.
+fn date_candidate(v: &str, p: &Patterns) -> Option<Candidate> {
+    let _ = p;
+    if v.len() < 8 || !v.contains('/') || v.contains("://") {
+        return None;
+    }
+    let (_, amb) = parse_timestamp_any(v)?;
+    if amb == Ambiguity::DmyMdy {
+        let mut c = cand(Cat::Timestamp, 540, "date_ambiguous");
+        c.alternatives = vec![(Cat::Metadata, 300), (Cat::NumericalId, 200)];
+        return Some(c);
+    }
+    let method = if v.as_bytes().get(2) == Some(&b'/') {
+        // Two-digit-first forms and CLF share this path.
+        if v.contains(':') && v.contains('+') || v.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 3 {
+            "clf_log_time"
+        } else {
+            "date_unambiguous"
+        }
+    } else {
+        "date_unambiguous"
+    };
+    let mut c = cand(Cat::Timestamp, 900, method);
+    c.alternatives.push((Cat::Metadata, 200));
+    Some(c)
+}
+
+// Compiled once: date_candidate runs for many non-date tokens, so the
+// three date regexes must not be recompiled per call. `Patterns` owns
+// equivalent regexes for the tokenizer gates; these are shared statics
+// for the parse dispatch.
+use std::sync::OnceLock;
+static CLF_RE: OnceLock<Regex> = OnceLock::new();
+static YMD_RE: OnceLock<Regex> = OnceLock::new();
+static DM_RE: OnceLock<Regex> = OnceLock::new();
+
+fn clf_re() -> &'static Regex {
+    CLF_RE.get_or_init(|| {
+        Regex::new(r"^(\d{1,2})/([A-Za-z]{3})/(\d{4}):(\d{2}):(\d{2}):(\d{2})\s*([+-]\d{4})$")
+            .unwrap()
+    })
+}
+fn ymd_re() -> &'static Regex {
+    YMD_RE.get_or_init(|| {
+        Regex::new(
+            r"^(\d{4})/(\d{1,2})/(\d{1,2})(?:[T\s]+(\d{1,2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*[+-]\d{4}|\s*Z)?))?$",
+        )
+        .unwrap()
+    })
+}
+fn dm_re() -> &'static Regex {
+    DM_RE.get_or_init(|| {
+        Regex::new(
+            r"^(\d{1,2})/(\d{1,2})/(\d{4})(?:[T\s]+(\d{1,2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*[+-]\d{4}|\s*Z)?))?$",
+        )
+        .unwrap()
+    })
+}
+
+// Unanchored span variants: `protected_mask` must find timestamps as
+// substrings of delimited lines, not only when they are the whole line.
+static ISO_SPAN: OnceLock<Regex> = OnceLock::new();
+static SLASH_SPAN: OnceLock<Regex> = OnceLock::new();
+static CLF_SPAN: OnceLock<Regex> = OnceLock::new();
+
+fn iso_span() -> &'static Regex {
+    ISO_SPAN.get_or_init(|| {
+        Regex::new(
+            r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?",
+        )
+        .unwrap()
+    })
+}
+
+fn slash_span() -> &'static Regex {
+    SLASH_SPAN.get_or_init(|| {
+        Regex::new(
+            r"(?:\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:[T\s]+\d{1,2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*[+-]\d{4}|\s*Z)?)?",
+        )
+        .unwrap()
+    })
+}
+
+fn clf_span() -> &'static Regex {
+    CLF_SPAN.get_or_init(|| {
+        Regex::new(r"\d{1,2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}\s*[+-]\d{4}").unwrap()
+    })
+}
+
+static PHONE_SPAN: OnceLock<Regex> = OnceLock::new();
+static UUID_SPAN: OnceLock<Regex> = OnceLock::new();
+
+fn phone_span() -> &'static Regex {
+    PHONE_SPAN.get_or_init(|| {
+        Regex::new(
+            r"(?i)\+?\(?\d[\d\s().\-]{6,30}(?:\s*(?:x|ext\.?|extension|#)\s*\d{1,6})?",
+        )
+        .unwrap()
+    })
+}
+
+fn uuid_span() -> &'static Regex {
+    UUID_SPAN.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:urn:uuid:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        )
+        .unwrap()
+    })
 }
 
 fn extract_host(v: &str) -> Option<String> {
@@ -1050,6 +1835,10 @@ impl Registry {
             }
             if TIME_LABELS.contains(&label.as_str()) && !value.is_empty() {
                 merged.push(cand(Cat::Timestamp, 800, "explicit_label"));
+            } else if NAME_LABELS.contains(&label.as_str()) && !value.is_empty() {
+                let mut c = cand(Cat::Metadata, 860, "name_label");
+                c.alternatives.push((Cat::Username, 300));
+                merged.push(c);
             } else if META_LABELS.contains(&label.as_str()) && !value.is_empty() {
                 merged.push(cand(Cat::Metadata, 780, "explicit_label"));
             }
@@ -1108,7 +1897,8 @@ impl Registry {
             let gap = primary.confidence - all[i].get(1).map(|c| c.confidence).unwrap_or(0);
             let ambiguous = gap < 200
                 || primary.method == "contextual_inference"
-                || primary.method == "entropy_shape";
+                || primary.method == "entropy_shape"
+                || primary.method == "date_ambiguous";
             let value = tok.tokens[i].value.clone();
             let normalized = normalize_value(&value, primary.category);
             let mut vh = [0u8; 16];
@@ -1138,6 +1928,44 @@ impl Registry {
                 value_hash: vh,
                 alternatives: primary.alternatives.clone(),
             });
+            // Derived registrable-domain field: URLs and hosts also store
+            // their primary domain (eTLD+1) as an extra, explicitly
+            // labelled domain field. Deterministic, never replaces the
+            // original value, skipped when it would duplicate it (bare
+            // `example.com`) or when the host is an IP / has no dot.
+            if matches!(primary.category, Cat::Url | Cat::Domain) {
+                let host = if primary.category == Cat::Url {
+                    extract_host(&value)
+                } else if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(value.trim().to_string())
+                };
+                if let Some(host) = host {
+                    let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+                    let v4_shaped = host.split('.').count() == 4
+                        && host.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()));
+                    if host.contains('.') && !is_ip && !v4_shaped {
+                        let reg = registrable_domain(&host);
+                        if !reg.is_empty() && reg != value.trim().to_ascii_lowercase() {
+                            let mut vh2 = [0u8; 16];
+                            vh2.copy_from_slice(&hmac_sha256(key, reg.as_bytes())[..16]);
+                            norm_parts.push(format!("domain:{}", reg));
+                            fields.push(Field {
+                                index: i,
+                                label: Some("registrable_domain".to_string()),
+                                category: Cat::Domain,
+                                confidence: primary.confidence.saturating_sub(40),
+                                ambiguous: false,
+                                display: Some(reg.clone()),
+                                encrypted: None,
+                                value_hash: vh2,
+                                alternatives: vec![],
+                            });
+                        }
+                    }
+                }
+            }
         }
         norm_parts.sort();
         let norm_fp = Sha256::hash(norm_parts.join("\u{1f}").as_bytes());
@@ -1224,12 +2052,128 @@ fn truncate_display(value: &str, max_bytes: usize) -> String {
     out
 }
 
+/// Canonical form used for the field-dictionary key and the normalized
+/// record fingerprint. The original text is always preserved separately
+/// (`display` / encrypted storage / source content) — normalization
+/// never rewrites what was read, it only defines equality.
 fn normalize_value(value: &str, cat: Cat) -> String {
+    let v = value.trim();
     match cat {
-        Cat::Email | Cat::Domain | Cat::Url | Cat::Username => value.trim().to_ascii_lowercase(),
-        Cat::Ipv4 | Cat::Ipv6 => value.trim().to_ascii_lowercase(),
-        _ => value.trim().to_string(),
+        // RFC 5321: the local part is case-sensitive; only the domain is
+        // lowercased. IDN domains lowercase fine (Unicode simple case).
+        Cat::Email => match v.rfind('@') {
+            Some(i) => format!("{}@{}", &v[..i], v[i + 1..].to_ascii_lowercase()),
+            None => v.to_string(),
+        },
+        // Full host, lowercased, trailing dot dropped. The primary
+        // domain (eTLD+1) is stored as a separate derived field — folding
+        // it into this key would make `api.x.com` display as `www.x.com`.
+        Cat::Domain => v.trim_end_matches('.').to_ascii_lowercase(),
+        Cat::Url => normalize_url(v),
+        // Login names are case-insensitive by convention.
+        Cat::Username => v.to_ascii_lowercase(),
+        Cat::Ipv4 => canonical_ipv4(v),
+        Cat::Ipv6 => canonical_ipv6(v).unwrap_or_else(|| v.to_ascii_lowercase()),
+        Cat::Phone => canonical_phone(v),
+        Cat::Timestamp => canonical_timestamp(v).unwrap_or_else(|| v.to_string()),
+        Cat::AccountId => uuid_shape(v).unwrap_or_else(|| v.to_string()),
+        _ => v.to_string(),
     }
+}
+
+/// URL normalization (RFC 3986 §6): lowercase scheme and host, drop
+/// default ports; userinfo, path, query and fragment stay verbatim
+/// (they are case-sensitive).
+fn normalize_url(v: &str) -> String {
+    let v = v.trim();
+    let (scheme, rest) = match v.find("://") {
+        Some(i) => (Some(v[..i].to_ascii_lowercase()), &v[i + 3..]),
+        None => (None, v),
+    };
+    let auth_end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_end);
+    let (userinfo, hostport) = match authority.rfind('@') {
+        Some(i) => (Some(&authority[..i]), &authority[i + 1..]),
+        None => (None, authority),
+    };
+    let (host, port) = if hostport.starts_with('[') {
+        let close = hostport.find(']').unwrap_or(hostport.len());
+        let h = &hostport[..=close];
+        let after = &hostport[close + 1..];
+        let p = after
+            .strip_prefix(':')
+            .map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+            .unwrap_or_default();
+        (h.to_string(), p)
+    } else {
+        match hostport.rfind(':') {
+            Some(i)
+                if !hostport[i + 1..].is_empty()
+                    && hostport[i + 1..].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (hostport[..i].to_string(), hostport[i + 1..].to_string())
+            }
+            _ => (hostport.to_string(), String::new()),
+        }
+    };
+    let host_l = host.to_ascii_lowercase();
+    let default_port = match scheme.as_deref() {
+        Some("http") | Some("ws") => port == "80",
+        Some("https") | Some("wss") => port == "443",
+        Some("ftp") => port == "21",
+        _ => false,
+    };
+    let mut out = String::new();
+    if let Some(s) = &scheme {
+        out.push_str(s);
+        out.push_str("://");
+    }
+    if let Some(ui) = userinfo {
+        out.push_str(ui);
+        out.push('@');
+    }
+    out.push_str(&host_l);
+    if !port.is_empty() && !default_port {
+        out.push(':');
+        out.push_str(&port);
+    }
+    out.push_str(tail);
+    out
+}
+
+/// E.164 (`+` followed by 7-15 digits) when — and only when — the
+/// international form is evident. The `(0)` trunk convention is
+/// removed; any other national formatting, and every number without a
+/// leading `+`, is kept verbatim (country code unknown: do not guess).
+fn canonical_phone(v: &str) -> String {
+    let t = v.trim();
+    let no_trunk = t.replace("(0)", "").replace("(0)", "");
+    let s = no_trunk.trim();
+    if !s.starts_with('+') {
+        return t.to_string();
+    }
+    let base = strip_phone_extension(s);
+    let digits: String = base.chars().filter(|c| c.is_ascii_digit()).collect();
+    if (7..=15).contains(&digits.len()) {
+        format!("+{digits}")
+    } else {
+        t.to_string()
+    }
+}
+
+fn strip_phone_extension(s: &str) -> &str {
+    let lower = s.to_ascii_lowercase();
+    for kw in ["extension", "ext.", "ext", "x", "#"] {
+        if let Some(i) = lower.rfind(kw) {
+            let after = s[i + kw.len()..].trim();
+            if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+                return &s[..i];
+            }
+        }
+    }
+    s
 }
 
 pub struct DemoRecognizer;
@@ -1257,11 +2201,15 @@ mod tests {
         let r = registry();
         let a = r.analyze("https://example.com/login:user@example.com:Summer2026!", &[1u8; 32], false);
         assert_eq!(a.classification, "URL_EMAIL_PASSWORD");
-        assert_eq!(a.fields.len(), 3);
+        // URL yields the original value plus the derived registrable
+        // domain (inserted directly after its source field).
+        assert_eq!(a.fields.len(), 4);
         assert_eq!(a.fields[0].category, Cat::Url);
-        assert_eq!(a.fields[1].category, Cat::Email);
-        assert_eq!(a.fields[2].category, Cat::Password);
-        assert!(a.fields[2].display.is_none());
+        assert_eq!(a.fields[1].category, Cat::Domain);
+        assert_eq!(a.fields[1].display.as_deref(), Some("example.com"));
+        assert_eq!(a.fields[2].category, Cat::Email);
+        assert_eq!(a.fields[3].category, Cat::Password);
+        assert!(a.fields[3].display.is_none());
     }
 
     #[test]
@@ -1305,10 +2253,12 @@ mod tests {
             &[1u8; 32],
             false,
         );
-        assert_eq!(a.fields.len(), 3);
+        // URL plus its derived registrable-domain field.
+        assert_eq!(a.fields.len(), 4);
         assert_eq!(a.fields[0].category, Cat::Url);
-        assert_eq!(a.fields[1].category, Cat::Email);
-        assert_eq!(a.fields[2].category, Cat::Password);
+        assert_eq!(a.fields[1].category, Cat::Domain);
+        assert_eq!(a.fields[2].category, Cat::Email);
+        assert_eq!(a.fields[3].category, Cat::Password);
         assert_eq!(a.classification, "URL_EMAIL_PASSWORD");
     }
 
@@ -1333,6 +2283,179 @@ mod tests {
     }
 
     #[test]
+    fn email_case_preserved_and_invalid_rejected() {
+        let k = [7u8; 32];
+        let r = registry();
+        // Local part keeps its case in the dictionary key; only the
+        // domain is case-insensitive (RFC 5321).
+        let a = r.analyze("Alice.Smith+News@EXAMPLE.COM", &k, false);
+        assert_eq!(a.fields[0].category, Cat::Email);
+        assert_eq!(a.fields[0].display.as_deref(), Some("Alice.Smith+News@EXAMPLE.COM"));
+        let b = r.analyze("Alice.Smith+News@example.com", &k, false);
+        assert_eq!(a.fields[0].value_hash, b.fields[0].value_hash);
+        let c = r.analyze("alice.smith+News@EXAMPLE.COM", &k, false);
+        assert_ne!(a.fields[0].value_hash, c.fields[0].value_hash);
+        // Dot-atom rules: these are not valid addresses.
+        let bad = r.analyze("a..b@example.com", &k, false);
+        assert_ne!(bad.fields[0].category, Cat::Email);
+        let bad2 = r.analyze(".bob@example.com", &k, false);
+        assert_ne!(bad2.fields[0].category, Cat::Email);
+        // IDN domains are recognized.
+        let idn = r.analyze("user@\u{043f}\u{0440}\u{0438}\u{043c}\u{0435}\u{0440}.\u{0440}\u{0444}", &k, false);
+        assert_eq!(idn.fields[0].category, Cat::Email);
+    }
+
+    #[test]
+    fn phone_e164_extension_and_domestic_verbatim() {
+        let k = [9u8; 32];
+        let r = registry();
+        // International numbers canonicalize to E.164 for the key...
+        let a = r.analyze("+44 (0)20 7946 0958", &k, false);
+        assert_eq!(a.fields[0].category, Cat::Phone);
+        let b = r.analyze("+44 20 7946 0958", &k, false);
+        assert_eq!(a.fields[0].value_hash, b.fields[0].value_hash);
+        // ...extension excluded from the E.164 form...
+        let c = r.analyze("+1 212 555 1234 x88", &k, false);
+        assert_eq!(c.fields[0].category, Cat::Phone);
+        let d = r.analyze("+1 212 555 1234", &k, false);
+        assert_eq!(c.fields[0].value_hash, d.fields[0].value_hash);
+        // ...national numbers without '+' keep their exact text.
+        let e = r.analyze("(020) 7946 0958", &k, false);
+        assert_eq!(e.fields[0].category, Cat::Phone);
+        assert_eq!(e.fields[0].display.as_deref(), Some("(020) 7946 0958"));
+        let f = r.analyze("020 7946 0958", &k, false);
+        assert_ne!(e.fields[0].value_hash, f.fields[0].value_hash);
+    }
+
+    #[test]
+    fn ip_forms_strict_and_canonical() {
+        let k = [11u8; 32];
+        let r = registry();
+        // Octal-looking and out-of-range octets are rejected as IPv4.
+        let z = r.analyze("01.02.03.04", &k, false);
+        assert_ne!(z.fields[0].category, Cat::Ipv4);
+        let o = r.analyze("256.1.1.1", &k, false);
+        assert_ne!(o.fields[0].category, Cat::Ipv4);
+        // IPv6 canonical form (RFC 5952) drives the dictionary key.
+        let a = r.analyze("2001:0DB8:0000:0000:0000:0000:0000:0001", &k, false);
+        assert_eq!(a.fields[0].category, Cat::Ipv6);
+        let b = r.analyze("2001:db8::1", &k, false);
+        assert_eq!(a.fields[0].value_hash, b.fields[0].value_hash);
+        // Malformed groups are rejected outright.
+        let m1 = r.analyze("1:2:3", &k, false);
+        assert_ne!(m1.fields[0].category, Cat::Ipv6);
+        let m2 = r.analyze("2001:db8:::1", &k, false);
+        assert_ne!(m2.fields[0].category, Cat::Ipv6);
+    }
+
+    #[test]
+    fn uuid_shape_recognized_and_normalized() {
+        let k = [13u8; 32];
+        let r = registry();
+        let a = r.analyze("session=550E8400-E29B-41D4-A716-446655440000", &k, false);
+        assert_eq!(a.fields[0].category, Cat::AccountId);
+        // case-insensitive hex keys the same dictionary entry
+        let b = r.analyze("session=550e8400-e29b-41d4-a716-446655440000", &k, false);
+        assert_eq!(a.fields[0].value_hash, b.fields[0].value_hash);
+        // urn:uuid: prefix accepted
+        let c = r.analyze("urn:uuid:550e8400-e29b-41d4-a716-446655440000", &k, false);
+        assert_eq!(c.fields[0].category, Cat::AccountId);
+        // near-miss (wrong length) is not forced into account_id
+        let d = r.analyze("550e8400-e29b-41d4-a716-44665544000", &k, false);
+        assert_ne!(d.fields[0].category, Cat::AccountId);
+    }
+
+    #[test]
+    fn date_formats_ambiguity_and_canonical_keys() {
+        let k = [17u8; 32];
+        let r = registry();
+        // CLF log time canonicalizes to the same UTC key as plain ISO.
+        let clf = r.analyze("17/Oct/2024:08:12:34 +0200", &k, false);
+        assert_eq!(clf.fields[0].category, Cat::Timestamp);
+        let iso = r.analyze("2024-10-17T06:12:34Z", &k, false);
+        assert_eq!(iso.fields[0].category, Cat::Timestamp);
+        assert_eq!(clf.fields[0].value_hash, iso.fields[0].value_hash);
+        // Day-first / month-first / ISO agree once the order is certain.
+        let dmy = r.analyze("31/12/2024 23:59:59", &k, false);
+        assert_eq!(dmy.fields[0].category, Cat::Timestamp);
+        let mdy = r.analyze("12/31/2024", &k, false);
+        assert_eq!(mdy.fields[0].category, Cat::Timestamp);
+        let ymd_dt = r.analyze("2024-12-31T23:59:59", &k, false);
+        let ymd_d = r.analyze("2024-12-31", &k, false);
+        assert_eq!(dmy.fields[0].value_hash, ymd_dt.fields[0].value_hash);
+        assert_eq!(mdy.fields[0].value_hash, ymd_d.fields[0].value_hash);
+        // Ambiguous day/month order: flagged, never converted.
+        let amb = r.analyze("01/02/2024", &k, false);
+        assert_eq!(amb.fields[0].category, Cat::Timestamp);
+        assert!(amb.fields[0].ambiguous);
+        let other = r.analyze("02/01/2024", &k, false);
+        assert_ne!(amb.fields[0].value_hash, other.fields[0].value_hash);
+        // Impossible calendar dates are not timestamps.
+        let bad = r.analyze("2024-02-30", &k, false);
+        assert_ne!(bad.fields[0].category, Cat::Timestamp);
+        let bad2 = r.analyze("31/02/2024", &k, false);
+        assert_ne!(bad2.fields[0].category, Cat::Timestamp);
+        // Epoch with explicit time label -> UTC key.
+        let ep = r.analyze("timestamp=1700000000", &k, false);
+        assert_eq!(ep.fields[0].category, Cat::Timestamp);
+        let epi = r.analyze("timestamp=2023-11-14T22:13:20Z", &k, false);
+        assert_eq!(ep.fields[0].value_hash, epi.fields[0].value_hash);
+    }
+
+    #[test]
+    fn url_normalization_and_registrable_domain_fields() {
+        let k = [5u8; 32];
+        let r = registry();
+        let a = r.analyze(
+            "https://Login.API.Example.CO.UK:8443/deep/path?q=1#frag",
+            &k,
+            false,
+        );
+        assert_eq!(a.fields[0].category, Cat::Url);
+        // display keeps the original text untouched
+        assert_eq!(
+            a.fields[0].display.as_deref(),
+            Some("https://Login.API.Example.CO.UK:8443/deep/path?q=1#frag")
+        );
+        // derived registrable-domain field
+        assert_eq!(a.fields.len(), 2);
+        assert_eq!(a.fields[1].category, Cat::Domain);
+        assert_eq!(a.fields[1].display.as_deref(), Some("example.co.uk"));
+        // scheme/host case and the default port are normalization-only
+        let x = r.analyze("https://WWW.Example.COM/a", &k, false);
+        let y = r.analyze("https://www.example.com/a", &k, false);
+        assert_eq!(x.fields[0].value_hash, y.fields[0].value_hash);
+        let z = r.analyze("https://www.example.com:443/a", &k, false);
+        assert_eq!(x.fields[0].value_hash, z.fields[0].value_hash);
+        let w = r.analyze("https://www.example.com:8443/a", &k, false);
+        assert_ne!(x.fields[0].value_hash, w.fields[0].value_hash);
+        // path case is preserved (case-sensitive per RFC 3986)
+        let p1 = r.analyze("https://example.com/Path", &k, false);
+        let p2 = r.analyze("https://example.com/path", &k, false);
+        assert_ne!(p1.fields[0].value_hash, p2.fields[0].value_hash);
+        // subdomain and registered domain are both stored
+        let sub = r.analyze("www.example.com", &k, false);
+        assert_eq!(sub.fields[0].display.as_deref(), Some("www.example.com"));
+        assert!(sub.fields.iter().any(|f| f.display.as_deref() == Some("example.com")));
+        let apex = r.analyze("example.com", &k, false);
+        assert_eq!(apex.fields.len(), 1); // nothing new to derive
+    }
+
+    #[test]
+    fn name_labels_map_to_metadata_with_alternative() {
+        let k = [21u8; 32];
+        let r = registry();
+        let a = r.analyze("name=Alice Smith", &k, false);
+        assert_eq!(a.fields[0].category, Cat::Metadata);
+        assert_eq!(a.fields[0].confidence, 860);
+        assert!(a.fields[0].alternatives.iter().any(|(c, _)| *c == Cat::Username));
+        // other meta labels keep their historical confidence
+        let b = r.analyze("status=active", &k, false);
+        assert_eq!(b.fields[0].category, Cat::Metadata);
+        assert_eq!(b.fields[0].confidence, 780);
+    }
+
+    #[test]
     fn unknown_fields_are_preserved() {
         let r = registry();
         let a = r.analyze("user@example.com", &[1u8; 32], false);
@@ -1341,3 +2464,6 @@ mod tests {
         assert!(a.tags.contains(&"PARTIAL_RECORD"));
     }
 }
+
+
+
