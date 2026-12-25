@@ -239,3 +239,32 @@ Branch `arena/97010ebe-record-parser` (base `5034076`):
   not classified as timestamps, phone numbers without a `+` country code
   are never rewritten, and unconfident values remain preserved as
   `UNKNOWN`/alternatives for later reclassification.
+
+## Addendum — 2026-12-19 production crash fix (unclosed bracket URL authority)
+
+A production scan (542 GB, 1459 files) hit
+`panicked at src/recognize.rs:2103:26: end byte index N is out of bounds for
+string of length N` (N = 4 and N = 9) repeatedly — per-file isolation kept the
+scan running, but affected records failed.
+
+**Root cause** (`normalize_url`): for an authority starting with `[` but
+without a closing `]`, `close = hostport.find(']').unwrap_or(hostport.len())`
+made `&hostport[..=close]` slice `..=len` — an exclusive-end panic whose
+message reports the inclusive bound, hence the exact `(N, N)` signature
+(reproduced byte-for-byte: `[abc` → `(4,4)`, `[2001:db8` → `(9,9)` — the
+second is a literal value from the corpus). Inputs reach this path through
+kv/structured records (`url=http://[...`), whose values are not
+delimiter-shredded.
+
+**Fix**: the bracketed branch now matches on `find(']')`; when absent the
+authority text is kept verbatim as the host with no port split (the
+well-formed path — default-port drop, lowercasing — is unchanged).
+
+**Regression coverage**: `malformed_bracketed_urls_do_not_panic` — direct
+`normalize_url` cases (unclosed `[`, `[2001:db8`, zone-form `fd00::1%25`),
+well-formed normalization assertions (`[::1]:80` → port dropped), and
+end-to-end kv/JSON records carrying malformed authorities. Suite: **35 + 2 +
+12, all green.** A repo-wide audit of every `..`/`..=` string index found no
+other instance of this class (all others are guarded by `find` results,
+length checks, or fixed hash sizes).
+
