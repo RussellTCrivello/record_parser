@@ -2099,14 +2099,21 @@ fn normalize_url(v: &str) -> String {
         None => (None, authority),
     };
     let (host, port) = if hostport.starts_with('[') {
-        let close = hostport.find(']').unwrap_or(hostport.len());
-        let h = &hostport[..=close];
-        let after = &hostport[close + 1..];
-        let p = after
-            .strip_prefix(':')
-            .map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
-            .unwrap_or_default();
-        (h.to_string(), p)
+        // A bracketed authority without a closing `]` (malformed, but real
+        // input) must not slice past the end: keep the text verbatim as
+        // the host and treat it as having no port.
+        match hostport.find(']') {
+            Some(close) => {
+                let h = hostport[..=close].to_string();
+                let after = &hostport[close + 1..];
+                let p = after
+                    .strip_prefix(':')
+                    .map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+                    .unwrap_or_default();
+                (h, p)
+            }
+            None => (hostport.to_string(), String::new()),
+        }
     } else {
         match hostport.rfind(':') {
             Some(i)
@@ -2453,6 +2460,44 @@ mod tests {
         let b = r.analyze("status=active", &k, false);
         assert_eq!(b.fields[0].category, Cat::Metadata);
         assert_eq!(b.fields[0].confidence, 780);
+    }
+
+    #[test]
+    fn malformed_bracketed_urls_do_not_panic() {
+        let k = [23u8; 32];
+        let r = registry();
+        // Real-corpus crash: an authority starting with '[' but never
+        // closed made `&hostport[..=close]` slice to `..=len` (panic at
+        // recognize.rs:2103, "end byte index N ... string of length N").
+        assert_eq!(normalize_url("http://[abc"), "http://[abc");
+        assert_eq!(normalize_url("HTTP://[ABC"), "http://[abc");
+        assert_eq!(normalize_url("http://[2001:db8"), "http://[2001:db8");
+        assert_eq!(
+            normalize_url("http://[fd00::1/health"),
+            "http://[fd00::1/health"
+        );
+        // Well-formed bracketed authorities keep their normalization:
+        // default port dropped, non-default kept, host lowercased.
+        assert_eq!(normalize_url("http://[::1]:80/x"), "http://[::1]/x");
+        assert_eq!(normalize_url("http://[::1]:8080/x"), "http://[::1]:8080/x");
+        // End-to-end through kv and delimited records — the real-corpus
+        // paths that reached normalize_url with a malformed authority.
+        for s in [
+            "url=http://[abc",
+            "{\"url\":\"http://[fd00::1/health\"}",
+            "host=ftp://[2001:db8",
+        ] {
+            let a = r.analyze(s, &k, false);
+            let url = a
+                .fields
+                .iter()
+                .find(|f| f.category == Cat::Url)
+                .unwrap_or_else(|| panic!("expected Url field for {s:?}"));
+            assert!(
+                url.display.as_deref().unwrap_or("").contains('['),
+                "display must keep the original authority for {s:?}"
+            );
+        }
     }
 
     #[test]
