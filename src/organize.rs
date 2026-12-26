@@ -2024,7 +2024,19 @@ mod tests {
         // completely (no merge, no leftover staging file).
         write_artifact(&target, &second).expect("replacement write");
         assert_eq!(summary_value(&target, "rows_written"), "999");
-        assert_eq!(index_count(&target), 1);
+        // A replacement goes through the same `create`, so it must not grow an
+        // index either: the importer reads in `row_id` order and never queries
+        // provenance (see `finish` for the measurement).
+        let replacement_indexes: i64 = Connection::open(&target)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='index' AND name LIKE 'idx_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(replacement_indexes, 0, "a replacement must not create an index");
         let _ = fs::remove_dir_all(&dir);
     }
 

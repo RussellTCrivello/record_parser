@@ -2,10 +2,10 @@
   "generated_by": "tools/frappe_parity.py",
   "note": "Derived from the named upstream checkout by executing its own datavault_config.py, import_utils.py and export_utils.py and by reading its DocType JSON. Do not edit by hand.",
   "upstream": {
-    "version": "2.1.1",
-    "commit": "90bebc70f2351e321c163cc0c534d8bdb55d06cd",
+    "version": "2.1.2",
+    "commit": "efb5258b5b4e9a451fed0e4528e94ab080ee3380",
     "commit_date": "2026-12-26",
-    "commit_subject": "Bump to 2.1.1",
+    "commit_subject": "Fix the row-limited resume, clarify a locked artifact, and review the release",
     "config": "/tmp/dv/datavault/datavault_config.py",
     "app": "datavault"
   },

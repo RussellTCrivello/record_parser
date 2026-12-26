@@ -1256,15 +1256,24 @@ fn organize_prepares_frappe_import() {
             "unknown",
         ]
     );
+    // The consumer reads the file in one `row_id` order pass and never queries
+    // provenance, so a secondary index only made the file bigger (18.7% on a
+    // 200k-row corpus); the artifact must not carry one.
     assert_eq!(
         artifact_scalar(
             &art,
-            "SELECT COUNT(*) FROM sqlite_master
-             WHERE type='index' AND name='idx_frappe_import_source'",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'",
             &[]
         ),
-        1,
-        "idx_frappe_import_source must exist"
+        0,
+        "the artifact must not carry a secondary index"
+    );
+    // App 2.1.1 refuses a `format` marker it does not know, so the organizer has
+    // to name the format it wrote.
+    assert_eq!(
+        artifact_text(&art, "SELECT value FROM organize_summary WHERE key = 'format'"),
+        "frappe_import/1",
+        "the artifact must name its format"
     );
 
     // Row count: two rows for the two emails + one bulk record.
@@ -1945,10 +1954,13 @@ fn organize_artifact_is_a_healthy_usable_database() {
         .unwrap_or(0);
     assert_eq!(fk, 0);
 
-    // The provenance index is present and actually chosen for the lookup the
-    // Frappe side makes when reporting an import error.
+    // The plan the importer depends on: its paged read walks the primary key in
+    // `row_id` order, with no sort and no index lookup.
     let mut stmt = art
-        .prepare("EXPLAIN QUERY PLAN SELECT row_id FROM frappe_import WHERE source_record_id = 1")
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT row_id FROM frappe_import \
+             WHERE row_id > 0 ORDER BY row_id",
+        )
         .unwrap();
     let plan: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(3))
@@ -1956,8 +1968,21 @@ fn organize_artifact_is_a_healthy_usable_database() {
         .map(|r| r.unwrap())
         .collect();
     assert!(
-        plan.iter().any(|line| line.contains("idx_frappe_import_source")),
-        "the source index must be used: {plan:?}"
+        plan.iter().any(|line| line.contains("INTEGER PRIMARY KEY")),
+        "the reader's paged scan must use the rowid key: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("TEMP B-TREE") || line.contains("USE TEMP")),
+        "the reader's paged scan must not sort: {plan:?}"
+    );
+    assert_eq!(
+        artifact_scalar(
+            &art,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'",
+            &[]
+        ),
+        0,
+        "no secondary index may be built for a scan the reader does by rowid"
     );
 
     // Skip reasons form a closed set.

@@ -1284,18 +1284,41 @@ def section_import(
         except OSError:
             pass
         kept = [column for column in columns if column not in optional]
-        projection = ", ".join(f'"{column}"' for column in kept)
-        target = sqlite3.connect(probe)
-        target.execute("ATTACH ? AS src", (f"file:{path.as_posix()}?mode=ro",))
-        target.execute(f"CREATE TABLE frappe_import AS SELECT {projection} FROM src.frappe_import")
-        target.commit()
-        target.close()
+        # Built with plain reads and plain writes: an `ATTACH ... file:...?mode=ro`
+        # only honours the URI when the sqlite3 build enables URI filenames on that
+        # connection, which Windows builds do not, and the whole point of this
+        # probe is to be portable.
+        reader = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+        try:
+            projection = ", ".join(f'"{column}"' for column in kept)
+            first_row = reader.execute(
+                f"SELECT {projection} FROM frappe_import ORDER BY row_id LIMIT 1"
+            ).fetchone()
+        finally:
+            reader.close()
+        definitions = ", ".join(
+            f'"{column}" {"INTEGER PRIMARY KEY" if column == "row_id" else "TEXT"}'
+            for column in kept
+        )
+        writer = sqlite3.connect(probe)
+        try:
+            writer.execute(f"CREATE TABLE frappe_import ({definitions})")
+            if first_row is not None:
+                writer.execute(
+                    f"INSERT INTO frappe_import VALUES ({', '.join('?' * len(kept))})",
+                    first_row,
+                )
+            writer.commit()
+        finally:
+            writer.close()
         kept_connection = sqlite3.connect(f"file:{probe.as_posix()}?mode=ro", uri=True)
-        select = ", ".join(f'"{column}"' for column in columns)
-        first = kept_connection.execute(
-            f"SELECT {select} FROM frappe_import ORDER BY row_id LIMIT 1"
-        ).fetchone()
-        kept_connection.close()
+        try:
+            select = ", ".join(f'"{column}"' for column in columns)
+            first = kept_connection.execute(
+                f"SELECT {select} FROM frappe_import ORDER BY row_id LIMIT 1"
+            ).fetchone()
+        finally:
+            kept_connection.close()
         if first is not None:
             fabricated = str(dict(zip(columns, first)).get("source_path", ""))
     finally:

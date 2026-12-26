@@ -939,3 +939,28 @@ Measured: 332 checks offline, 367 on the 74-row sample, 368 on the 200,074-row
 artifact, 386 with the CSV and XLSX sections — all `0 failed`, against 2.1.1.
 `docs/RUNBOOK_WINDOWS_TO_DEBIAN.md` is added as the operator's procedure.
 
+### Addendum follow-up — 2026-12-26, the first Windows run of the release
+
+The user's first `cargo test` on `1d29c03` found three defects in this project, all
+introduced by the previous round's index removal and all now fixed:
+
+* the test target did not compile — a second unit test still called `index_count`,
+  a closure local to the first test;
+* `tests/regression_e2e.rs` demanded `idx_frappe_import_source` in two places.
+
+Both now assert what the consumer needs rather than an implementation detail: no
+`idx_%` index, `format = frappe_import/1`, and the plan the reader's paged query
+depends on (`SEARCH … USING INTEGER PRIMARY KEY`, no temp b-tree). `cargo build
+--release` had succeeded, so only the test target was affected — and no test result
+in this report had ever been produced by a compiler, which is why the runbook now
+puts `cargo test` before anything else.
+
+`tools/verify_frappe_compat.py` also failed on Windows: its "missing column" probe
+built the derived table with `ATTACH 'file:…?mode=ro'`, which only honours the URI
+where SQLite enables URI filenames on that connection. Debian does, the Windows
+build does not, so stage 17 aborted instead of proving the hazard. The probe now
+copies one row through ordinary read and write connections. `REVISION = 10`.
+
+Upstream reached `efb5258` (2.1.2) during the same day; the drift check flagged it,
+the fixture was regenerated, and the artifact contract was confirmed unchanged.
+

@@ -52,16 +52,29 @@ and setting the local ref to it:
 ```powershell
 cd C:\Users\P\Videos\record_parser
 
-# 1. what the remote actually has (copy the hash)
-git ls-remote origin refs/heads/main
+# 1. try the ordinary path first
+git fetch --prune origin
+git status -sb
 
-# 2. write that hash into the local remote-tracking ref
-git update-ref refs/remotes/origin/main <paste-the-hash>
+# 2. if it still reports the branch as behind (or repeats the "cannot lock ref"
+#    error), point the stale remote-tracking ref at what the remote really has.
+#    The hash is put in a variable: in PowerShell a bare <...> is a redirection.
+$hash = (git ls-remote origin refs/heads/main).Split()[0]
+$hash
+git update-ref refs/remotes/origin/main $hash
 
 # 3. now a normal fast-forward works
 git switch main
 git pull --ff-only
 git log --oneline -1
+```
+
+If `git status` shows a staged deletion of a file that exists on the remote
+(`D POWERSHELL_REFERENCE.md`), restore it; the pull does this for you, but it is
+cheaper to know:
+
+```powershell
+git restore --staged --worktree -- POWERSHELL_REFERENCE.md
 ```
 
 If the pull stops because of your modified `Cargo.lock` (it is modified locally
@@ -342,12 +355,13 @@ queue**, so a worker for that queue has to be alive — on a standard bench inst
 that is supervisor's job:
 
 ```bash
-supervisorctl status | grep long          # the queue worker must be RUNNING
+supervisorctl status | grep long                       # a worker must be RUNNING
+bench --site <site> worker --queue long                # or start one in the foreground
 ```
 
-If nothing is running, either start the worker under supervisor
-(`sudo supervisorctl start frappe-bench-web:`… is install-specific — check
-`supervisorctl status`), or skip the queue entirely and run in the foreground.
+If none is running, either start it under supervisor (`supervisorctl status`
+shows the programs your install defines) or skip the queue and run in the
+foreground below.
 
 **Alternative: foreground inside tmux**, if you have no worker:
 
@@ -384,8 +398,17 @@ bench --site <site> execute datavault.db_import.set_database_import_pacing \
 ```
 
 States are `queued`, `running`, `paused`, `cancelled`, `failed`, `completed`, and
-`completed_with_errors`. A run that finishes with `failed > 0` keeps the ids it
-could retry:
+`completed_with_errors`. Three behaviours worth knowing, all from the app's own
+`docs/DB_IMPORT_OPERATIONS.md`:
+
+* `pause` and `cancel` take effect at the **next checkpoint**, so a pause lands at a
+  batch boundary (about one `batch_size` of rows), not instantly.
+* `row_limit` belongs to the **job**, not to a session: resuming passes what is left
+  of it, so a `limit` survives a pause/resume cycle (this was fixed in 2.1.2).
+* `is_stale` turns true when the worker has not reported for 180 s; it means the
+  worker stopped, not that the import finished.
+
+A run that finishes with `failed > 0` keeps the ids it could retry:
 
 ```bash
 bench --site <site> execute datavault.db_import.retry_failed_database_import \
@@ -464,6 +487,7 @@ refuse as duplicates.
 |---|---|---|
 | `No module named datavault.db_import` | app older than 2.1.0 | update the app (§7a) or use §12 |
 | `The SQLite artifact does not exist: /…` | path is the *server's* path | pass the Linux path, not `C:\…`; check §7b |
+| `The artifact is locked by another process; try again once it is free` | a copy still in flight, or a file on a busy share | wait, then re-run the preflight |
 | `The artifact is not a readable SQLite database` | the transfer altered the file | re-copy binary, compare SHA-256 (§6) |
 | `The artifact is missing columns: …` | artifact from an older `datavault.exe` | rebuild on Windows, regenerate (§4) |
 | `The artifact's row_id column must be an integer, not TEXT` | hand-edited artifact | regenerate; never edit the file |
@@ -473,6 +497,9 @@ refuse as duplicates.
 | `Set at most 10000 rows per second` | pacing above the cap | use `0` for no ceiling |
 | job stays `queued` | no long-queue worker | start one, or run in the foreground (§9) |
 | job `failed` after ~2 hours | background job timeout | resume with `start_after` + `upsert` (§10) |
+| `This import is still running` on resume | the pause has not reached a checkpoint yet | wait for `paused`, then resume |
+| `This import has already finished` | the job ended (or was cancelled) | start a new job, or `retry_failed_database_import` |
+| `This import reached its row limit` | the job's own `limit` is used up | start a new job with `start_after` = `last_row_id` |
 | `completed_with_errors` | some rows were refused | read `failures`, then `retry_failed_database_import` |
 
 ---
@@ -482,6 +509,11 @@ refuse as duplicates.
 Keep on Windows: the corpus, the vault (it is the index — re-organising needs no
 rescan), and the artifact if you want to re-run the import. Delete from the
 server: the artifact, always, once the import is confirmed.
+
+The app ships its own operator's guide — `docs/DB_IMPORT_OPERATIONS.md` in the
+Datavault checkout — which covers the state machine, the API controls and the
+Desk page. This runbook is the part upstream cannot know: how the file is made and
+what it must contain. Read them together.
 
 Nothing about the artifact depends on the OS that wrote it, and nothing in the
 import path writes to the file — the server opens it read-only, so a half-finished
