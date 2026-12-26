@@ -331,3 +331,56 @@ universal speedup or a controlled optimization study. The report median is
 based on five runs; no baseline report timing exists because the command is
 new in v2.
 
+## Addendum — 2026-12-26 `datavault organize` (Frappe import artifact)
+
+### Starting state (differs from the task brief)
+
+The brief described `src/organize.rs`, `mod organize;` in `src/main.rs`, and
+`datavault/datavault_config.py` as already present. None of the three existed
+in this checkout (`git ls-files` has no `organize` path, and the crate is
+`datavault 2.0.0`, schema v5). The organizer was therefore written from
+scratch, and the type table was verified against the Frappe app's
+authoritative `TYPE_FIELDS` in `datavault/datavault_config.py` from the
+`Datavault` Frappe app repository rather than a local copy.
+
+### Sandbox build environment
+
+`/tmp` is wiped between sessions, so the offline toolchain from
+`BUILD_RECIPE.md` was rebuilt: `rustc-bin`, `rustc-bin-driver`, and
+`rustc-bin-llvm` 1.101.0 wheels from PyPI (`rustc 1.101.0`, `cargo 1.101.0`)
+plus `python3 vendor_offline.py` (69 crates from GitHub codeload,
+`ALL VENDORED: 69`). One adjustment was needed for the vendored sources: the
+GitHub source of `crossbeam-utils 0.8.23` / `crossbeam-epoch 0.9.21` enables
+the optional `atomic-maybe-uninit` feature, so that crate was vendored too
+(`taiki-e/atomic-maybe-uninit` v0.3.4). Cargo therefore wanted to rewrite
+`Cargo.lock`; the committed lockfile is left unchanged (the dependency graph
+of the crate itself is untouched and still has **no new runtime
+dependencies**).
+
+### Verification results
+
+| Check | Command | Result |
+|---|---|---|
+| Build | `cargo build --offline` | Pass, 0 warnings |
+| Organizer unit tests | `cargo test --offline --bin datavault organize` | **11 passed**, 0 failed |
+| Full suite | `cargo test --offline` | **69 passed**, 0 failed (49 unit + 2 migration + 16 regression + 2 report) |
+| Warning surface | `cargo check --offline --all-targets` | 0 warnings |
+| Type table vs Frappe | `type_table()` compared to `TYPE_FIELDS` | **56/56** names, field tuples, and order identical (pinned by `type_table_matches_frappe_config`) |
+| Schema | `sqlite3 <FILE> ".schema frappe_import"` (via a Python `sqlite3` shim — no `sqlite3` CLI in this sandbox) | 15 columns in contract order + `idx_frappe_import_source` |
+| Row contract | e2e `organize_prepares_frappe_import` | every row keeps a password and one identifier; no cell holds the joiner; no-password line in `import_skipped` with reason `missing_password` |
+| Multi-value explosion | e2e (two emails → two rows) and unit tests | Pass |
+| Cap reporting | e2e `organize_caps_expansions` (planned 4, cap 2), unit `plan_caps_expansions_and_reports_the_remainder` (planned 12, cap 4) | Rows capped, `capped_rows`/`capped_records` exact |
+| Atomic replacement | e2e `organize_replaces_output_atomically` (read-only output directory) | Exit non-zero, previous file **byte-identical**, `PRAGMA integrity_check` still `ok`, no staging file left behind; a later run replaces the file wholesale (fresh `row_id`s, new row count) |
+| Dry run | e2e `organize_dry_run_writes_nothing` | No file and no directory content created; counts reported |
+| Exit codes | manual + e2e | success `0`; missing vault `1`; unknown `--type` `2`; `--max-expansions 0` `2` |
+| No values printed | e2e assertions on stdout **and** stderr for emails, password, domain, username, phone | Pass |
+| Docs | `organize --help` and root `--help` compared with `COMMAND_REFERENCE.md` blocks | Verbatim match (trailing spaces trimmed, as in the existing blocks) |
+
+### Blocked
+
+`cargo clippy` cannot run in this sandbox: the pip-based toolchain ships
+`rustc`, `cargo`, and `rustdoc` only, and `clippy-driver` is not distributed
+on PyPI (`static.rust-lang.org` and `crates.io` are unreachable). The
+substitute used here is a zero-warning `cargo check --offline --all-targets`
+plus a manual pass for common lints in `src/organize.rs`. Run
+`cargo clippy --all-targets` on a host with a full toolchain before release.

@@ -1,5 +1,33 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- New `datavault organize` command: prepares indexed records as a SQLite
+  database for the Frappe `Datavault` app's import (`frappe_import`,
+  `import_skipped`, `organize_summary`, index `idx_frappe_import_source`).
+  - Values map to Frappe's eight fields; the `type` column is one of the 56
+    combination names from the Frappe app's `TYPE_FIELDS` (verified name by
+    name and in order), left empty when the populated fields do not match so
+    Frappe infers the type.
+  - Multi-value fields explode into one row per value (never a joined cell),
+    capped per record by `--max-expansions`, with the capped rows reported.
+  - A row is produced only with a password plus one login identifier; other
+    records are written to `import_skipped` with a reason
+    (`missing_password`, `missing_identifier`). Rejected values (NUL, over
+    140 characters, unparseable IPs) are counted by reason.
+  - The vault is only read (`search::query_records`); the artifact is a new
+    file written through a staging file and renamed into place, so a failed
+    run leaves an existing output file byte-identical; on Unix it is created
+    owner-only (`0600`) because it holds plaintext passwords. `--dry-run`
+    writes nothing. Values are never printed: counts and reasons only.
+  - `cargo test --bin datavault organize` covers the type table, value
+    normalization, expansion/capping, skip reasons, and atomic replacement;
+    `tests/regression_e2e.rs` adds four end-to-end tests (row/skip contract,
+    no values on stdout/stderr, atomic replacement, capping, dry run).
+
+
 ## [2.0.0] — 2026-12-19
 
 ### Added

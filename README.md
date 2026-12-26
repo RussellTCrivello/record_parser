@@ -123,7 +123,7 @@ summary, and the scan still exits 0. The full table and edge cases are in
 
 ## Commands
 
-All 19 subcommands of `datavault` (`datavault <command> --help` prints the
+All 20 subcommands of `datavault` (`datavault <command> --help` prints the
 complete flag list and defaults for each):
 
 | Command | Purpose |
@@ -135,6 +135,7 @@ complete flag list and defaults for each):
 | `control` | Pause, resume, or cancel a running job (`--job ID`) |
 | `search` | Metadata search, or ripgrep-style original-content search (`--pattern`) |
 | `export` | On-demand CSV/XLSX export (filters, `--columns`, `--redact`, `--prune`) |
+| `organize` | Prepare recognized records as a Frappe "Datavault" import SQLite file (`--output`, `--type`, `--max-expansions`, `--extra-as-unknown`, `--dry-run`) |
 | `verify` | Verify database, archive blocks, and source references (`--integrity`) |
 | `stats` | Measured storage accounting (`--storage-breakdown`, `--json`, `--persist`) |
 | `report` | Analytics and data-quality report (`--format` text, JSON, Markdown, or CSV; `--output`; `--persist`) |
@@ -194,6 +195,32 @@ password_hash, password, metadata, unknown
 ```
 
 Only categories present in the result are included. Every category gets exactly one uniquely-named column: when a record contains several values of the same category (two URLs, three emails, ...), they are joined into that category's single cell with ` | ` (exact duplicates collapse to one) instead of spilling into `url_2`-style overflow columns. Sensitive values are exported exactly as stored unless `--redact` is given. Use `--columns` to select a subset; legacy overflow names such as `url_2` are folded back to their category, and `--columns fields` explicitly requests the combined field list.
+
+## Frappe "Datavault" import
+
+`datavault organize --output <FILE>` turns indexed records into a new SQLite
+file the Frappe `Datavault` app imports directly; the vault itself is never
+modified. The file holds `frappe_import` (one row per credential, columns
+`row_id, source_record_id, source_path, source_line, entry_id, naming_series,
+type, url_name, domain_name, email_address, username, phone, password,
+ipv4_or_ipv6, unknown` and index `idx_frappe_import_source`),
+`import_skipped` (records that could not become a row, with a reason), and
+`organize_summary` (counts for auditing).
+
+Multi-value fields explode into one row per value — two emails produce two
+rows, never a joined cell — and `--max-expansions` caps that per record with
+the capped rows reported. A row exists only if it has a password and at least
+one login identifier (email address, username, or phone); `type` is one of the
+56 Frappe combination names when the populated fields match exactly, and stays
+empty (Frappe infers the type) when they do not. The artifact is written
+through a staging file and renamed into place, so a failed run never damages an
+existing output file, and `--dry-run` writes nothing. On Unix the artifact is
+created owner-only (`0600`) because it holds plaintext passwords. Values are
+never printed: the summary reports counts and reasons only.
+
+```sh
+datavault organize --output import.sqlite --classification PASSWORD --max-expansions 16
+```
 
 ## Worker pipeline and job control
 

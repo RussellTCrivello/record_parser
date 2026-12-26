@@ -52,6 +52,7 @@ SUBCOMMANDS:
     index       Rebuild duplicate groups and SQLite query statistics
     jobs        List running and completed jobs with live metrics
     optimize    WAL checkpoint, ANALYZE and optional VACUUM
+    organize    Prepare recognized records as a Frappe "Datavault" import database
     report      Analytics and data-quality report for indexed records
     restore     Restore a vault snapshot
     resume      Continue interrupted / pending scan jobs
@@ -687,6 +688,112 @@ datavault --vault <VAULT> export --format xlsx --output <FILE> --limit 1000000 -
   the flag, exports of 256 MiB or more print a stderr hint suggesting
   `--max-rows-per-file`.
 
+
+
+### `organize` — prepare a Frappe "Datavault" import database
+
+
+```text
+datavault-organize
+Prepare recognized records as a Frappe "Datavault" import database
+
+USAGE:
+    datavault organize [OPTIONS] --output <PATH>
+
+OPTIONS:
+        --classification <TEXT>    Only records whose classification contains TEXT
+        --dry-run                  Report counts without creating the output file
+        --extra-as-unknown         Also write non-credential categories (tokens, ports, timestamps,
+                                   ...) into the unknown column
+    -h, --help                     Print help information
+        --max-expansions <N>       Maximum output rows per record (multi-value fields explode into
+                                   one row per value) [default: 32]
+    -o, --output <PATH>            Output SQLite file; written to a temp file and renamed (the vault
+                                   is never modified)
+        --path <TEXT>              Only records whose source path contains TEXT
+        --quiet                    Suppress the summary
+        --record-limit <N>         Maximum records to organize [default: 1000000]
+        --status <TEXT>            Only records with this status (ok, error, or a tag)
+        --type <TYPE>              Force one of the 56 Frappe combination types; values outside it
+                                   are pruned (default: derive per record, empty when unknown)
+        --vault <PATH>             Vault directory (DATAVAULT_HOME, or <home>/.datavault)
+```
+
+#### Settings
+
+| Setting | Default | Description |
+|---|---|---|
+| `-o`, `--output <PATH>` | *(required)* | Destination SQLite file. Parent directories are created. The file is built in a hidden staging file beside it (`.\<name>.\<pid>.\<nanos>.tmp`) and renamed into place only once it is complete. |
+| `--type <TYPE>` | *(derive per record)* | Force one of the 56 Frappe combination types (`TYPE_FIELDS` in the Frappe app's `datavault_config.py`), matched case-insensitively. Values whose field is not part of the forced type are pruned (Frappe's `clear_irrelevant` rule) and counted in the `pruned values:` line. An unknown name exits 2. |
+| `--status <STATUS>` (alias `--status-filter`) | *(all)* | Status filter, identical to `search --status`. |
+| `--classification <SUBSTRING>` | *(all)* | Classification substring filter (upper-cased), identical to `search --classification`. |
+| `--path <SUBSTRING>` | *(all)* | Stored-path substring filter, identical to `search --path`. |
+| `--record-limit <N>` | `1000000` | Maximum records read from the vault (clamped to `[1, 1_000_000]` by the query layer). When the limit is reached, the summary says so. |
+| `--max-expansions <N>` | `32` | Maximum `frappe_import` rows a single record may produce. Rows beyond the cap are dropped and reported as `capped_rows` / `capped_records`. `0` exits 2. |
+| `--extra-as-unknown` | off | Also place non-credential categories (`port`, `numerical_id`, `account_id`, `timestamp`, `token`, `api_key`, `access_token`, `password_hash`, `metadata`) into the `unknown` column. Without it those categories are dropped. Password *hashes* are never treated as passwords. |
+| `--dry-run` | off | Plan and report counts without creating the output file. Nothing is written anywhere, and no directory content is created. |
+| `--quiet` | off | Suppress the summary line and skip/reject lines (errors are still printed to stderr). |
+
+#### Examples
+
+```text
+# Straightforward artifact for the Frappe importer
+datavault --vault <VAULT> organize --output <FILE>
+
+# Only password-classified records, at most 8 rows per record, quiet
+datavault --vault <VAULT> organize --output <FILE> --classification PASSWORD --max-expansions 8 --quiet
+
+# What would be written? (counts only; no file)
+datavault --vault <VAULT> organize --output <FILE> --dry-run
+
+# Force one type for a clean bulk import, and keep tokens in the unknown column
+datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra-as-unknown
+```
+
+#### Behaviour
+
+- **Read-only on the vault.** Records come from the same metadata reader
+  `search` and `export` use (`search::query_records`); the vault database is
+  never modified and no schema/migration is involved. Organizing does not
+  create a vault: with a missing vault the command exits 1.
+- **Artifact schema.** `frappe_import(row_id INTEGER PRIMARY KEY,
+  source_record_id, source_path, source_line, entry_id, naming_series, type,
+  url_name, domain_name, email_address, username, phone, password,
+  ipv4_or_ipv6, unknown)` with index
+  `idx_frappe_import_source(source_record_id, source_path, source_line)`,
+  plus `import_skipped(skip_id, source_record_id, reason)` and
+  `organize_summary(key, value)`. `entry_id` and `naming_series` are left
+  empty so Frappe assigns them.
+- **Row contract.** A row is produced only when the record has a password
+  **and** at least one login identifier (email address, username, or phone).
+  Everything else becomes an `import_skipped` row with a reason
+  (`missing_password`, `missing_identifier`).
+- **Multi-value fields explode.** Two emails produce two rows, never one
+  joined cell; no cell ever contains ` | `. Values are deduplicated per field
+  the way Frappe compares them: domain, email, and IP ignore case; everything
+  else, including passwords, must match exactly. `--max-expansions` caps the
+  cartesian product per record, and the summary reports exactly what was
+  capped.
+- **Type derivation.** `type` is the combination whose field set exactly
+  matches the record's populated fields; otherwise the column is empty so
+  Frappe infers the type. `unknown` never contributes to the type. The 56
+  names are verified against the Frappe app's `TYPE_FIELDS`.
+- **Value normalization.** Non-password values are trimmed, passwords keep
+  their whitespace exactly. Blank values are absent. NUL characters, values
+  longer than 140 characters, and unparseable IPv4/IPv6 values are rejected
+  (counted per reason, never echoed).
+- **Atomic replacement.** A run that fails at any point deletes its staging
+  file and leaves an existing `--output` file byte-identical; a successful run
+  replaces the file wholesale. The finished file is created owner-only
+  (`0600`) on Unix because it holds plaintext passwords. `--dry-run` creates
+  nothing.
+- **Values are never printed.** The summary reports counts and reasons only
+  (`organize: records_read=… organized=… skipped=… rows=… planned_rows=…
+  capped_rows=… capped_records=…`, then `skip reasons:`, `pruned values:`,
+  `rejected values:`). The output path is not printed either.
+- **Exit codes.** `0` success; `1` the vault cannot be opened or the artifact
+  cannot be written; `2` invalid option value (unknown `--type`,
+  `--max-expansions 0`).
 
 
 ### `stats` — measured storage accounting
@@ -1473,6 +1580,7 @@ SUBCOMMANDS:
     index       Rebuild duplicate groups and SQLite query statistics
     jobs        List running and completed jobs with live metrics
     optimize    WAL checkpoint, ANALYZE and optional VACUUM
+    organize    Prepare recognized records as a Frappe "Datavault" import database
     report      Analytics and data-quality report for indexed records
     restore     Restore a vault snapshot
     resume      Continue interrupted / pending scan jobs

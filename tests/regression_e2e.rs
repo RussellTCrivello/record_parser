@@ -1087,3 +1087,513 @@ fn xlsx_cell_text_is_xml_safe() {
         "control bytes never reached the cells; the corpus did not exercise sanitisation"
     );
 }
+
+// ------------------------------------------------- frappe import organizer
+
+/// Values used by the organizer tests.  They are also the strings that must
+/// never appear on the command's stdout/stderr.
+const ORG_EMAIL_A: &str = "alice@login.example";
+const ORG_EMAIL_B: &str = "bob@login.example";
+const ORG_NO_PW_EMAIL: &str = "carol@nopw.example";
+const ORG_PASSWORD: &str = "S3cret!two";
+const ORG_DOMAIN: &str = "example.net";
+const ORG_OTHER_DOMAIN: &str = "shop.example";
+const ORG_USERNAME: &str = "erin";
+const ORG_PHONE: &str = "5550100";
+
+fn org_corpus_sensitive() -> Vec<&'static str> {
+    vec![
+        ORG_EMAIL_A,
+        ORG_EMAIL_B,
+        ORG_NO_PW_EMAIL,
+        ORG_PASSWORD,
+        ORG_DOMAIN,
+        ORG_OTHER_DOMAIN,
+        ORG_USERNAME,
+        ORG_PHONE,
+    ]
+}
+
+/// Run `datavault <args>` and return (success, stdout, stderr).
+fn run_dv(vault: &Path, args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(bin())
+        .arg("--vault")
+        .arg(vault)
+        .args(args)
+        .output()
+        .expect("run datavault");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn artifact_column_names(conn: &Connection) -> Vec<String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info('frappe_import') ORDER BY cid")
+        .unwrap();
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    names
+}
+
+fn artifact_scalar(conn: &Connection, sql: &str, ps: &[&dyn rusqlite::ToSql]) -> i64 {
+    scalar(conn, sql, ps)
+}
+
+fn artifact_text(conn: &Connection, sql: &str) -> String {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// Files the organizer may leave behind in an output directory: staging files
+/// are hidden (`.<name>.<pid>.<nanos>.tmp`) and must never survive a run.
+fn staging_leftovers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp") || name.ends_with("-journal"))
+        .collect()
+}
+
+/// End-to-end regression for `datavault organize` (Frappe import artifact):
+/// a two-email line explodes into two rows, a line without a password is
+/// recorded as a skip instead of a row, the schema matches the Frappe side
+/// exactly, and no corpus value reaches stdout or stderr.
+#[test]
+fn organize_prepares_frappe_import() {
+    let tmp = TempDir::new("organize");
+    let corpus = tmp.sub("corpus");
+    // Bulk corpus: one record with username + password + IP.
+    write_corpus(&corpus, 1, 1);
+    fs::write(
+        corpus.join("edge.log"),
+        format!(
+            "site={ORG_DOMAIN},email={ORG_EMAIL_A},email={ORG_EMAIL_B},password={ORG_PASSWORD}\n\
+             site=nopw.example,email={ORG_NO_PW_EMAIL}\n"
+        ),
+    )
+    .unwrap();
+
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["--keep-source-paths", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "organize scan");
+    assert!(status.success(), "scan exited with {status}");
+    let vault_conn = db(&vault);
+    assert_eq!(count_where(&vault_conn, "SELECT COUNT(*) FROM record_index"), 3);
+
+    let out_db = tmp.path().join("import.sqlite");
+    let (ok, stdout, stderr) = run_dv(
+        &vault,
+        &["organize", "--output", out_db.to_str().unwrap()],
+    );
+    assert!(ok, "organize failed: stdout={stdout} stderr={stderr}");
+
+    // Nothing recognizable from the corpus may be printed -- counts only.
+    for value in org_corpus_sensitive() {
+        assert!(
+            !stdout.contains(value),
+            "stdout must not print corpus values ({value}): {stdout}"
+        );
+        assert!(
+            !stderr.contains(value),
+            "stderr must not print corpus values ({value}): {stderr}"
+        );
+    }
+    assert!(
+        stdout.contains("organize: records_read=3") && stdout.contains("rows=3"),
+        "summary must report counts: {stdout}"
+    );
+    assert!(
+        stdout.contains("missing_password=1"),
+        "summary must report the skip reason: {stdout}"
+    );
+
+    // Record ids straight from the vault, so the artifact can be tied back.
+    let record_id = |file: &str, line: i64| -> i64 {
+        vault_conn
+            .query_row(
+                "SELECT r.id FROM record_index r JOIN source_files s ON s.id = r.source_id
+                 WHERE s.path LIKE ?1 AND r.line_no = ?2",
+                params![format!("%{file}"), line],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let two_email_record = record_id("edge.log", 1);
+    let no_password_record = record_id("edge.log", 2);
+
+    let art = Connection::open(&out_db).unwrap();
+
+    // Schema contract, in Frappe's column order.
+    assert_eq!(
+        artifact_column_names(&art),
+        vec![
+            "row_id",
+            "source_record_id",
+            "source_path",
+            "source_line",
+            "entry_id",
+            "naming_series",
+            "type",
+            "url_name",
+            "domain_name",
+            "email_address",
+            "username",
+            "phone",
+            "password",
+            "ipv4_or_ipv6",
+            "unknown",
+        ]
+    );
+    assert_eq!(
+        artifact_scalar(
+            &art,
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='index' AND name='idx_frappe_import_source'",
+            &[]
+        ),
+        1,
+        "idx_frappe_import_source must exist"
+    );
+
+    // Row count: two rows for the two emails + one bulk record.
+    assert_eq!(artifact_scalar(&art, "SELECT COUNT(*) FROM frappe_import", &[]), 3);
+
+    // The two-email line yields two rows, one value each, sharing the password.
+    let emails: Vec<String> = {
+        let mut stmt = art
+            .prepare(
+                "SELECT email_address FROM frappe_import
+                 WHERE source_record_id = ?1 ORDER BY email_address",
+            )
+            .unwrap();
+        stmt.query_map(params![two_email_record], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        emails,
+        vec![ORG_EMAIL_A.to_string(), ORG_EMAIL_B.to_string()],
+        "two emails must produce two separate rows"
+    );
+    let shared: i64 = artifact_scalar(
+        &art,
+        "SELECT COUNT(*) FROM frappe_import
+         WHERE source_record_id = ?1 AND password = ?2 AND type = 'DOMAIN_EMAIL_PASSWORD'
+           AND domain_name = ?3",
+        &[&two_email_record as &dyn rusqlite::ToSql, &ORG_PASSWORD, &ORG_DOMAIN],
+    );
+    assert_eq!(shared, 2, "both expanded rows carry the same password and type");
+
+    // The no-password line is a skip with a reason, never a row.
+    assert_eq!(
+        artifact_scalar(
+            &art,
+            "SELECT COUNT(*) FROM frappe_import WHERE source_record_id = ?1",
+            &[&no_password_record as &dyn rusqlite::ToSql]
+        ),
+        0,
+        "a record without a password must not produce a row"
+    );
+    let reasons: Vec<String> = {
+        let mut stmt = art
+            .prepare("SELECT reason FROM import_skipped WHERE source_record_id = ?1")
+            .unwrap();
+        stmt.query_map(params![no_password_record], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(reasons, vec!["missing_password".to_string()]);
+    assert_eq!(artifact_scalar(&art, "SELECT COUNT(*) FROM import_skipped", &[]), 1);
+
+    // Contract: no joined cells, and every row keeps password + identifier.
+    let mut stmt = art
+        .prepare(
+            "SELECT url_name, domain_name, email_address, username, phone, password,
+                    ipv4_or_ipv6, unknown FROM frappe_import",
+        )
+        .unwrap();
+    let rows: Vec<Vec<String>> = stmt
+        .query_map([], |r| (0..8).map(|i| r.get::<_, String>(i)).collect())
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        for cell in row {
+            assert!(!cell.contains(" | "), "cells must never hold a joined list: {cell}");
+        }
+        assert!(!row[5].is_empty(), "every row must keep its password");
+        assert!(
+            !row[2].is_empty() || !row[3].is_empty() || !row[4].is_empty(),
+            "every row must keep at least one login identifier"
+        );
+    }
+    assert_eq!(
+        artifact_scalar(
+            &art,
+            "SELECT COUNT(*) FROM frappe_import
+             WHERE password = '' OR (email_address = '' AND username = '' AND phone = '')",
+            &[]
+        ),
+        0,
+        "no artifact row may lack a password or an identifier"
+    );
+
+    // The summary table mirrors the printed counts.
+    assert_eq!(
+        artifact_text(&art, "SELECT value FROM organize_summary WHERE key='records_read'"),
+        "3"
+    );
+    assert_eq!(
+        artifact_text(&art, "SELECT value FROM organize_summary WHERE key='rows_written'"),
+        "3"
+    );
+    assert_eq!(
+        artifact_text(
+            &art,
+            "SELECT value FROM organize_summary WHERE key='skipped_missing_password'"
+        ),
+        "1"
+    );
+    assert!(staging_leftovers(tmp.path()).is_empty());
+}
+
+/// The artifact replaces an existing file only after the new one is complete:
+/// a failed run leaves the previous file byte-identical, a later run replaces
+/// it wholesale (fresh row ids, new row count), and no staging file survives.
+#[test]
+fn organize_replaces_output_atomically() {
+    let tmp = TempDir::new("organizeatomic");
+    let corpus = tmp.sub("corpus");
+    fs::write(
+        corpus.join("a.log"),
+        format!("site={ORG_DOMAIN},email={ORG_EMAIL_A},password={ORG_PASSWORD}\n"),
+    )
+    .unwrap();
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "atomic scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let out_dir = tmp.sub("out");
+    let out_db = out_dir.join("import.sqlite");
+    let (ok, stdout, stderr) = run_dv(&vault, &["organize", "--output", out_db.to_str().unwrap()]);
+    assert!(ok, "first organize failed: {stdout}{stderr}");
+    {
+        let art = Connection::open(&out_db).unwrap();
+        assert_eq!(artifact_scalar(&art, "SELECT COUNT(*) FROM frappe_import", &[]), 1);
+    }
+
+    // A failing run (output directory not writable) must not touch the file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let previous = fs::read(&out_db).unwrap();
+        fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let (ok, stdout, stderr) =
+            run_dv(&vault, &["organize", "--output", out_db.to_str().unwrap()]);
+        fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!ok, "organize into a read-only directory must fail: {stdout}{stderr}");
+        assert!(
+            stderr.contains("organize failed"),
+            "failure must be reported with a reason: {stderr}"
+        );
+        for value in org_corpus_sensitive() {
+            assert!(!stderr.contains(value) && !stdout.contains(value), "no values on failure");
+        }
+        assert_eq!(
+            fs::read(&out_db).unwrap(),
+            previous,
+            "a failed run must leave the previous artifact byte-identical"
+        );
+        assert!(staging_leftovers(&out_dir).is_empty(), "no staging file may survive a failure");
+        let art = Connection::open(&out_db).unwrap();
+        assert_eq!(artifact_scalar(&art, "SELECT COUNT(*) FROM frappe_import", &[]), 1);
+        let integrity: String = art.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(integrity, "ok", "the surviving artifact must still be a healthy database");
+    }
+
+    // A later successful run replaces the file with a complete new artifact.
+    fs::write(
+        corpus.join("b.log"),
+        format!(
+            "site={ORG_OTHER_DOMAIN},user={ORG_USERNAME},password={ORG_PASSWORD},phone={ORG_PHONE}\n"
+        ),
+    )
+    .unwrap();
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "atomic rescan");
+    assert!(status.success(), "rescan exited with {status}");
+    let (ok, stdout, stderr) = run_dv(&vault, &["organize", "--output", out_db.to_str().unwrap()]);
+    assert!(ok, "second organize failed: {stdout}{stderr}");
+    let art = Connection::open(&out_db).unwrap();
+    assert_eq!(
+        artifact_scalar(&art, "SELECT COUNT(*) FROM frappe_import", &[]),
+        2,
+        "the replacement artifact is the new file, not an append"
+    );
+    assert_eq!(
+        artifact_scalar(&art, "SELECT MIN(row_id) FROM frappe_import", &[]),
+        1,
+        "row ids restart in the replaced file"
+    );
+    let integrity: String = art.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(integrity, "ok");
+    assert!(staging_leftovers(&out_dir).is_empty());
+}
+
+/// `--dry-run` reports the same counts but creates no file (and no directory
+/// content), and an unopenable vault fails with a non-zero exit instead of
+/// writing an empty artifact.
+#[test]
+fn organize_dry_run_writes_nothing() {
+    let tmp = TempDir::new("organizedry");
+    let corpus = tmp.sub("corpus");
+    fs::write(
+        corpus.join("a.log"),
+        format!("site={ORG_DOMAIN},email={ORG_EMAIL_A},password={ORG_PASSWORD}\n"),
+    )
+    .unwrap();
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "dry-run scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let out_dir = tmp.sub("out");
+    let out_db = out_dir.join("import.sqlite");
+    let (ok, stdout, stderr) = run_dv(
+        &vault,
+        &["organize", "--output", out_db.to_str().unwrap(), "--dry-run"],
+    );
+    assert!(ok, "dry run failed: {stdout}{stderr}");
+    assert!(!out_db.exists(), "a dry run must not create the output file");
+    assert!(
+        fs::read_dir(&out_dir).unwrap().next().is_none(),
+        "a dry run must not create anything in the output directory"
+    );
+    assert!(
+        stdout.contains("organize: records_read=1") && stdout.contains("rows=1"),
+        "a dry run must still report the plan: {stdout}"
+    );
+    assert!(stdout.contains("dry run"), "the summary must say it was a dry run: {stdout}");
+    for value in org_corpus_sensitive() {
+        assert!(!stdout.contains(value) && !stderr.contains(value), "no values in a dry run");
+    }
+
+    // The same run without --dry-run produces the file the dry run described.
+    let (ok, stdout, stderr) = run_dv(&vault, &["organize", "--output", out_db.to_str().unwrap()]);
+    assert!(ok, "real run failed: {stdout}{stderr}");
+    let art = Connection::open(&out_db).unwrap();
+    assert_eq!(artifact_scalar(&art, "SELECT COUNT(*) FROM frappe_import", &[]), 1);
+
+    // An unopenable vault: non-zero exit, and still no file at a new path.
+    let missing_vault = tmp.path().join("no-such-vault");
+    let never = tmp.sub("never");
+    let never_db = never.join("import.sqlite");
+    let (ok, _, stderr) = run_dv(
+        &missing_vault,
+        &["organize", "--output", never_db.to_str().unwrap()],
+    );
+    assert!(!ok, "organize without a vault must fail");
+    assert!(
+        stderr.contains("cannot open vault"),
+        "the failure must name the cause: {stderr}"
+    );
+    assert!(!never_db.exists(), "a failed run must not create the output file");
+    assert_eq!(fs::read_dir(&never).unwrap().count(), 0);
+}
+
+/// Multi-value fields explode into separate rows, and `--max-expansions` caps
+/// that explosion: the artifact holds the cap, the summary reports exactly what
+/// was dropped, and no cell holds a joined list.
+#[test]
+fn organize_caps_expansions() {
+    let tmp = TempDir::new("organizecap");
+    let corpus = tmp.sub("corpus");
+    // Two emails x two usernames x one password = four rows from one record.
+    fs::write(
+        corpus.join("a.log"),
+        format!(
+            "site={ORG_DOMAIN},email={ORG_EMAIL_A},email={ORG_EMAIL_B},\
+             user={ORG_USERNAME},user=erin2,password={ORG_PASSWORD}\n"
+        ),
+    )
+    .unwrap();
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "cap scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let out_db = tmp.path().join("capped.sqlite");
+    let (ok, stdout, stderr) = run_dv(
+        &vault,
+        &[
+            "organize",
+            "--output",
+            out_db.to_str().unwrap(),
+            "--max-expansions",
+            "2",
+        ],
+    );
+    assert!(ok, "capped organize failed: {stdout}{stderr}");
+    assert!(
+        stdout.contains("rows=2") && stdout.contains("planned_rows=4")
+            && stdout.contains("capped_rows=2") && stdout.contains("capped_records=1"),
+        "the cap must be reported: {stdout}"
+    );
+    for value in org_corpus_sensitive() {
+        assert!(!stdout.contains(value) && !stderr.contains(value), "no values in the summary");
+    }
+
+    let art = Connection::open(&out_db).unwrap();
+    assert_eq!(artifact_scalar(&art, "SELECT COUNT(*) FROM frappe_import", &[]), 2);
+    assert_eq!(
+        artifact_text(&art, "SELECT value FROM organize_summary WHERE key='rows_capped'"),
+        "2"
+    );
+    assert_eq!(
+        artifact_text(&art, "SELECT value FROM organize_summary WHERE key='records_capped'"),
+        "1"
+    );
+    assert_eq!(
+        artifact_text(&art, "SELECT value FROM organize_summary WHERE key='max_expansions'"),
+        "2"
+    );
+    // Identical record provenance, one value per cell, no joined lists.
+    assert_eq!(
+        artifact_scalar(
+            &art,
+            "SELECT COUNT(DISTINCT source_record_id || ':' || source_line) FROM frappe_import",
+            &[]
+        ),
+        1
+    );
+    let mut stmt = art
+        .prepare("SELECT url_name, domain_name, email_address, username, phone, password, ipv4_or_ipv6, unknown FROM frappe_import")
+        .unwrap();
+    let cells: Vec<Vec<String>> = stmt
+        .query_map([], |r| (0..8).map(|i| r.get::<_, String>(i)).collect())
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    for cell in cells.iter().flatten() {
+        assert!(!cell.contains(" | "), "no cell may hold a joined list: {cell}");
+    }
+    // Each capped row still carries the password and one identifier.
+    for row in &cells {
+        assert_eq!(row[5], ORG_PASSWORD);
+        assert!(!row[2].is_empty() && !row[3].is_empty());
+    }
+}

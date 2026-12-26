@@ -3,6 +3,7 @@ mod db;
 mod export;
 mod hw;
 mod ingest;
+mod organize;
 mod pipeline;
 mod recognize;
 mod report;
@@ -41,6 +42,8 @@ enum Command {
     Search(SearchArgs),
     /// Generate a CSV or XLSX export on demand (never a permanent copy)
     Export(ExportArgs),
+    /// Prepare recognized records as a Frappe "Datavault" import database
+    Organize(OrganizeArgs),
     /// Report measured storage accounting
     Stats(StatsArgs),
     /// Analytics and data-quality report for indexed records
@@ -171,6 +174,30 @@ struct SearchArgs {
     regex: bool,
     #[clap(short = 'j', long, default_value_t = 0, help = "Content-search worker threads; 0 = all cores")]
     threads: usize,
+}
+
+#[derive(Parser, Debug)]
+struct OrganizeArgs {
+    #[clap(short, long, value_name = "PATH", help = "Output SQLite file; written to a temp file and renamed (the vault is never modified)")]
+    output: String,
+    #[clap(long = "type", value_name = "TYPE", help = "Force one of the 56 Frappe combination types; values outside it are pruned (default: derive per record, empty when unknown)")]
+    type_name: Option<String>,
+    #[clap(long, value_name = "TEXT", help = "Only records whose classification contains TEXT")]
+    classification: Option<String>,
+    #[clap(long, value_name = "TEXT", help = "Only records whose source path contains TEXT")]
+    path: Option<String>,
+    #[clap(long, alias = "status-filter", value_name = "TEXT", help = "Only records with this status (ok, error, or a tag)")]
+    status: Option<String>,
+    #[clap(long, default_value_t = 1_000_000, value_name = "N", help = "Maximum records to organize")]
+    record_limit: usize,
+    #[clap(long, default_value_t = organize::DEFAULT_MAX_EXPANSIONS, value_name = "N", help = "Maximum output rows per record (multi-value fields explode into one row per value)")]
+    max_expansions: usize,
+    #[clap(long, help = "Also write non-credential categories (tokens, ports, timestamps, ...) into the unknown column")]
+    extra_as_unknown: bool,
+    #[clap(long, help = "Report counts without creating the output file")]
+    dry_run: bool,
+    #[clap(long, help = "Suppress the summary")]
+    quiet: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -671,6 +698,39 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             let s = export::run_export(&vault, &o).map_err(|e| { eprintln!("error: export failed: {}", e); 1 })?;
             println!("export: {} -> {} rows={} sheets={} bytes={} files={} pruned={} pruned_bytes={}",
                 a.format, s.path.display(), s.rows, s.sheets, s.bytes, s.files, s.pruned, s.pruned_bytes);
+            Ok(())
+        }
+        Command::Organize(a) => {
+            if a.max_expansions == 0 {
+                eprintln!("error: --max-expansions must be at least 1");
+                return Err(2);
+            }
+            let type_name = match a.type_name.as_deref() {
+                Some(requested) => match organize::canonical_type(requested) {
+                    Some(canonical) => Some(canonical),
+                    None => {
+                        eprintln!("error: unknown --type; use one of the 56 Frappe combination types");
+                        return Err(2);
+                    }
+                },
+                None => None,
+            };
+            let options = organize::OrganizeOptions {
+                output: PathBuf::from(&a.output),
+                type_name,
+                classification: a.classification.clone(),
+                path: a.path.clone(),
+                status: a.status.clone(),
+                record_limit: a.record_limit.max(1).min(1_000_000),
+                max_expansions: a.max_expansions,
+                extra_as_unknown: a.extra_as_unknown,
+                dry_run: a.dry_run,
+            };
+            let outcome = organize::run_organize(&vault, &options)
+                .map_err(|e| { eprintln!("error: organize failed: {}", e); 1 })?;
+            if !a.quiet {
+                organize::print_summary(&outcome);
+            }
             Ok(())
         }
         Command::Stats(a) => {

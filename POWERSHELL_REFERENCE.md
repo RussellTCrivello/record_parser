@@ -234,6 +234,55 @@ Success prints
 
 ---
 
+## `organize` — Prepare recognized records as a Frappe "Datavault" import database
+
+### Complete command
+
+```powershell
+.\datavault.exe --vault "C:\Datavault\vault" organize `
+    --output "C:\Exports\import.sqlite" `
+    --type "EMAIL_PASSWORD" `
+    --status "ok" `
+    --classification "PASSWORD" `
+    --path "C:\Corpus" `
+    --record-limit 1000000 `
+    --max-expansions 32 `
+    --extra-as-unknown `
+    --dry-run `
+    --quiet
+```
+
+### Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `--output <PATH>` (short `-o`) | *(required)* | Destination SQLite file for the Frappe import. Parent directories are created; the file is built in a hidden staging file beside it and renamed into place when complete, so a failed run leaves an existing file untouched. Never the vault database — the vault is only read. |
+| `--type <TYPE>` | *(derive per record)* | Force one of the 56 Frappe combination types (matched case-insensitively, e.g. `EMAIL_PASSWORD`, `URL_DOMAIN_USERNAME_PASSWORD_IP`). Values whose field the forced type does not include are pruned and counted; an unknown name exits 2. |
+| `--status <STATUS>` (alias `--status-filter`) | *(all)* | Status filter, identical to `search --status` (`ok`, `error`, or a classification tag). |
+| `--classification <SUBSTRING>` | *(all)* | Classification substring filter (input upper-cased), identical to `search --classification`. |
+| `--path <SUBSTRING>` | *(all)* | Stored-path substring filter, identical to `search --path`. Plaintext matching needs a `--keep-source-paths` vault. |
+| `--record-limit <N>` | `1000000` | Maximum records read from the vault (clamped to `[1, 1_000_000]`). Reaching the limit is reported in the summary. |
+| `--max-expansions <N>` | `32` | Maximum import rows one record may produce. Multi-value fields explode into one row per value; rows beyond the cap are dropped and reported. `0` exits 2. |
+| `--extra-as-unknown` | off | Also place non-credential categories (ports, tokens, timestamps, hashes, ...) in the `unknown` column instead of dropping them. |
+| `--dry-run` | off | Report the counts without creating the output file (nothing is written). |
+| `--quiet` | off | Suppress the summary; errors still go to stderr. |
+| `--vault <PATH>` | see *Global options* | Vault directory for this command. It must already exist (organize never creates a vault). |
+| `--help`, `-h` | — | Print this command's help and exit 0. |
+
+The artifact contains `frappe_import` (columns `row_id`, `source_record_id`,
+`source_path`, `source_line`, `entry_id`, `naming_series`, `type`,
+`url_name`, `domain_name`, `email_address`, `username`, `phone`, `password`,
+`ipv4_or_ipv6`, `unknown`, plus index `idx_frappe_import_source`),
+`import_skipped` (`skip_id`, `source_record_id`, `reason`) and
+`organize_summary` (`key`, `value`). A row is produced only when the record
+has a password and at least one login identifier; no cell ever holds a joined
+list. On Unix the artifact is created owner-only (`0600`) because it holds
+plaintext passwords. The command prints counts and reasons only — never a value. Exit codes:
+`0` success, `1` vault cannot be opened or artifact cannot be written, `2`
+invalid option value.
+
+---
+
 ## `stats` — Report measured storage accounting
 
 ### Complete command
