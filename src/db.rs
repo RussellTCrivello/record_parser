@@ -105,19 +105,26 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 /// classification/tags. This is a one-time format migration; it is idempotent
 /// and runs only when schema_version < 3.
 /// Final index set, identical to migrations/004_compact_columns.sql.
-/// Table rebuilds in migrate_v4 drop the rebuilt table (and its indexes),
-/// so init_schema re-creates this set on every open. IF NOT EXISTS makes it
-/// a no-op for databases that already have the indexes.
-/// The four per-record indexes on `record_index`. Every record INSERT
-/// maintains all four (B-tree pages + WAL amplification), which measures
-/// as roughly half of total scan wall time. Scans therefore drop them for
-/// the bulk load and rebuild them before finishing — see
-/// `ingest::ScanIndexes`. Everything else (dictionary, file, archive,
-/// error indexes) is small or per-file and stays.
+/// Table rebuilds in migrate_v4 drop the rebuilt table (and its indexes), so
+/// `init_schema` re-creates this set whenever `schema_is_current` says anything
+/// is missing.  IF NOT EXISTS makes it a no-op for databases that already have
+/// the indexes.
+/// The per-record indexes on `record_index`. Every record INSERT maintains
+/// all of them (B-tree pages + WAL amplification), which measures as roughly
+/// half of total scan wall time. Scans therefore drop them for the bulk load
+/// and rebuild them before finishing — see `ingest::ScanIndexes`. Everything
+/// else (dictionary, file, archive, error indexes) is small or per-file and
+/// stays.
+///
+/// `idx_ri_status` is a *partial* index: only rows whose status is not ok are
+/// indexed, so `search --status error` walks a handful of index entries instead
+/// of scanning every record to find the rare ones, while a healthy vault pays
+/// almost nothing to maintain it (no page for the common case at all).
 const RECORD_INDEXES: &str = "CREATE INDEX IF NOT EXISTS idx_ri_source ON record_index(source_id);
          CREATE INDEX IF NOT EXISTS idx_ri_exact ON record_index(exact_fp);
          CREATE INDEX IF NOT EXISTS idx_ri_norm ON record_index(norm_fp);
-         CREATE INDEX IF NOT EXISTS idx_ri_class ON record_index(class_id);";
+         CREATE INDEX IF NOT EXISTS idx_ri_class ON record_index(class_id);
+         CREATE INDEX IF NOT EXISTS idx_ri_status ON record_index(id) WHERE status <> 0;";
 
 /// Drop the per-record indexes before a bulk load (write path only; the
 /// rows themselves are untouched). Idempotent.
@@ -126,7 +133,8 @@ pub fn drop_record_indexes(conn: &Connection) -> Result<()> {
         "DROP INDEX IF EXISTS idx_ri_source;
          DROP INDEX IF EXISTS idx_ri_exact;
          DROP INDEX IF EXISTS idx_ri_norm;
-         DROP INDEX IF EXISTS idx_ri_class;",
+         DROP INDEX IF EXISTS idx_ri_class;
+         DROP INDEX IF EXISTS idx_ri_status;",
     )?;
     Ok(())
 }
@@ -414,6 +422,76 @@ pub fn remove_source_paths(conn: &Connection, key: &[u8]) -> Result<usize> {
     Ok(changed)
 }
 
+/// Meta rows every vault must carry.  Inserted with `INSERT OR IGNORE`, so a
+/// vault that already has them has nothing to write.
+///
+/// `job_retention` / `stats_retention` bound the append-only bookkeeping tables
+/// (`processing_jobs`, `storage_statistics`); 0 keeps everything.
+const META_DEFAULTS: [(&str, &str); 6] = [
+    ("export_retention_days", "0"),
+    ("store_secrets", "1"),
+    ("no_source_paths", "1"),
+    ("max_display_bytes", "256"),
+    ("job_retention", "200"),
+    ("stats_retention", "500"),
+];
+
+/// Every index the schema requires.  Kept in one place so "is this vault up to
+/// date?" is one query instead of nine DDL statements.
+const EXPECTED_INDEXES: [&str; 10] = [
+    "idx_ri_source",
+    "idx_ri_exact",
+    "idx_ri_norm",
+    "idx_ri_class",
+    "idx_ri_status",
+    "idx_cd_classification",
+    "idx_sf_fingerprint",
+    "idx_co_fingerprint",
+    "idx_ab_content",
+    "idx_pe_job",
+];
+
+/// True when this vault needs no DDL and no default rows: current schema
+/// version, every required index present, every default meta key present.
+///
+/// This is what keeps a read-only command cheap and side-effect free.  Before
+/// this check, *every* invocation -- including `search`, `stats`, `report`,
+/// `export` and `verify` -- executed nine `CREATE INDEX IF NOT EXISTS`
+/// statements and four `INSERT OR IGNORE`s against the vault.  Those statements
+/// change nothing, but each one still opens a write transaction, so concurrent
+/// readers serialised on the write lock and a command that only reads could
+/// leave WAL frames (and `-wal`/`-shm` files) behind.
+fn schema_is_current(conn: &Connection) -> Result<bool> {
+    if !table_exists(conn, "record_index")? {
+        return Ok(false);
+    }
+    let version = get_meta(conn, "schema_version")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1);
+    if version < 5 {
+        return Ok(false);
+    }
+    let index_placeholders = vec!["?"; EXPECTED_INDEXES.len()].join(",");
+    let index_count: i64 = conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ({})",
+            index_placeholders
+        ),
+        rusqlite::params_from_iter(EXPECTED_INDEXES.iter().copied()),
+        |r| r.get(0),
+    )?;
+    if index_count as usize != EXPECTED_INDEXES.len() {
+        return Ok(false);
+    }
+    let key_placeholders = vec!["?"; META_DEFAULTS.len()].join(",");
+    let key_count: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM meta WHERE key IN ({})", key_placeholders),
+        rusqlite::params_from_iter(META_DEFAULTS.iter().map(|(key, _)| *key)),
+        |r| r.get(0),
+    )?;
+    Ok(key_count as usize == META_DEFAULTS.len())
+}
+
 pub fn init_schema(conn: &Connection) -> Result<()> {
     if !table_exists(conn, "record_index")? {
         conn.execute_batch(SCHEMA)?;
@@ -436,24 +514,87 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             conn.execute_batch(MIGRATION_005)?;
             set_meta(conn, "schema_version", "5")?;
         }
+        if schema_is_current(conn)? {
+            // Nothing to create and nothing to insert: leave the vault
+            // untouched, so a read command never takes the write lock.
+            return Ok(());
+        }
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES ('export_retention_days', '0')",
-        [],
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES ('store_secrets', '1')",
-        [],
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES ('no_source_paths', '1')",
-        [],
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES ('max_display_bytes', '256')",
-        [],
-    )?;
+    for (key, value) in META_DEFAULTS {
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+    }
     ensure_indexes(conn)?;
+    Ok(())
+}
+
+/// Keep the append-only bookkeeping tables bounded.
+///
+/// `processing_jobs`, `processing_errors` and `storage_statistics` grow with
+/// every scan and every `stats --persist`, and nothing ever removed a row: on a
+/// long-lived vault `jobs`, `report` and `stats` get slower forever because
+/// their inputs never shrink.  Retention comes from the vault's own `meta`
+/// (`job_retention`, `stats_retention`); 0 keeps everything.
+///
+/// A job that has not finished yet is never pruned: it is the row a running
+/// `control` or `resume` needs to find.
+pub fn prune_bookkeeping(conn: &Connection) -> Result<(u64, u64, u64)> {
+    let keep_jobs: i64 = get_meta(conn, "job_retention")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(200);
+    let keep_stats: i64 = get_meta(conn, "stats_retention")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(500);
+    let mut jobs = 0u64;
+    let mut errors = 0u64;
+    let mut statistics = 0u64;
+    if keep_jobs > 0 {
+        jobs = conn.execute(
+            "DELETE FROM processing_jobs
+             WHERE finished_at IS NOT NULL
+               AND id NOT IN (SELECT id FROM processing_jobs
+                              WHERE finished_at IS NOT NULL
+                              ORDER BY id DESC LIMIT ?1)",
+            params![keep_jobs],
+        )? as u64;
+        // Errors of pruned jobs go with them; errors that belong to no job are
+        // kept, because they describe a failure someone may still need to see.
+        errors = conn.execute(
+            "DELETE FROM processing_errors
+             WHERE job_id IS NOT NULL
+               AND job_id NOT IN (SELECT id FROM processing_jobs)",
+            [],
+        )? as u64;
+    }
+    if keep_stats > 0 {
+        statistics = conn.execute(
+            "DELETE FROM storage_statistics
+             WHERE id NOT IN (SELECT id FROM storage_statistics ORDER BY id DESC LIMIT ?1)",
+            params![keep_stats],
+        )? as u64;
+    }
+    Ok((jobs, errors, statistics))
+}
+
+/// Prune only when the bookkeeping has grown well past its retention.
+///
+/// Called at the end of a scan: an ordinary scan pays one `COUNT(*)` and
+/// nothing else, while a vault that has been running for a year folds its own
+/// history back down without anyone remembering to run maintenance.
+pub fn prune_bookkeeping_if_large(conn: &Connection) -> Result<()> {
+    let keep_jobs: i64 = get_meta(conn, "job_retention")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(200);
+    if keep_jobs <= 0 {
+        return Ok(());
+    }
+    let jobs: i64 = conn.query_row("SELECT COUNT(*) FROM processing_jobs", [], |r| r.get(0))?;
+    if jobs <= keep_jobs * 2 {
+        return Ok(());
+    }
+    prune_bookkeeping(conn)?;
     Ok(())
 }
 

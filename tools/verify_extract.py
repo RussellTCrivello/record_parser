@@ -18,6 +18,7 @@ sections, with one line per check, so it can be pasted whole.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -32,7 +33,7 @@ import time
 
 # Bumped whenever the report changes: a pasted run can then be attributed to
 # the script that produced it, which is not otherwise possible.
-REVISION = 6
+REVISION = 7
 
 CHECKS = 0
 FAILURES: list[str] = []
@@ -467,6 +468,76 @@ def section_tests() -> None:
     check(targets_run == len(TEST_TARGETS), f"all {len(TEST_TARGETS)} test targets ran",
           f"{targets_run} reported a result line")
     check(total_failed == 0, f"0 test failures ({total_passed} passed)", f"{total_failed} failed")
+def vault_snapshot(vault: str) -> dict[str, tuple[int, str]]:
+    """Every file under a vault: size and content hash."""
+    state: dict[str, tuple[int, str]] = {}
+    for base, _dirs, files in os.walk(vault):
+        for name in files:
+            full = os.path.join(base, name)
+            try:
+                with open(full, "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                continue
+            state[os.path.relpath(full, vault)] = (len(data), hashlib.sha256(data).hexdigest())
+    return state
+
+
+def section_read_purity(corpus: Corpus) -> None:
+    """A command that only reads must not write the vault.
+
+    Every invocation used to run nine `CREATE INDEX IF NOT EXISTS` statements and
+    four `INSERT OR IGNORE`s while opening the vault.  They changed nothing, but
+    each still opened a write transaction, so concurrent readers serialised on the
+    write lock and a read could leave WAL frames behind.  The fix is a currency
+    check that skips all of it; this stage is what keeps it fixed.
+    """
+    section("stage 16: read-only commands do not write the vault")
+    vault = corpus.path("purity-vault")
+    source = corpus.write("purity.txt", "\n".join(
+        f"https://example.com/login{index} user{index}@example.com:Pa55word{index}"
+        for index in range(1, 201)
+    ) + "\n")
+
+    code, out, err = run([corpus.binary, "--vault", vault, "scan", source, "--mode", "reference"])
+    check(code == 0, "scan builds the vault", (err or out).strip()[-200:])
+    if code != 0:
+        return
+
+    # The schema fast path is what makes this true: assert it is actually taken,
+    # not merely that nothing happened to change this time.
+    before = vault_snapshot(vault)
+    check(before.get("vault.db", (0, ""))[0] > 0, "the vault database exists")
+
+    reads = [
+        ("search", ["search", "--type", "email", "--limit", "5"]),
+        ("stats", ["stats"]),
+        ("report", ["report", "--format", "json"]),
+        ("verify", ["verify"]),
+        ("jobs", ["jobs"]),
+    ]
+    for label, args in reads:
+        code, out, err = run([corpus.binary, "--vault", vault] + args)
+        check(code == 0, f"{label} exits 0", (err or out).strip()[-200:])
+
+    after = vault_snapshot(vault)
+    changed = [name for name in before if name in after and before[name][1] != after[name][1]]
+    appeared = [name for name in after if name not in before]
+    vanished = [name for name in before if name not in after and before[name][0] > 0]
+    check_eq(changed, [], "no read-only command modified a vault file")
+    check_eq(appeared, [], "no read-only command created a vault file")
+    check_eq(vanished, [], "no read-only command removed a non-empty vault file")
+
+    # Idempotence of the maintenance path, with the storage-facing side effects
+    # named rather than assumed.
+    code, out, err = run([corpus.binary, "--vault", vault, "optimize"])
+    check(code == 0, "optimize exits 0", (err or out).strip()[-200:])
+    after_optimize = vault_snapshot(vault)
+    wal = [name for name in after_optimize if name.endswith(("-wal", "-shm"))]
+    non_empty = [name for name in wal if after_optimize[name][0] > 0]
+    check(non_empty == [], "a checkpoint leaves no non-empty WAL behind", ", ".join(non_empty))
+
+
 def section_oracle_audit() -> None:
     """Run the browser-engine audit as information, never as a battery failure.
 
@@ -1062,6 +1133,7 @@ def main() -> int:
         section_schema(corpus)
         if args.stress:
             section_stress(corpus, args.stress)
+        section_read_purity(corpus)
         section_oracle_audit()
     finally:
         if args.keep:

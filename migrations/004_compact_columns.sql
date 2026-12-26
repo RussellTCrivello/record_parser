@@ -135,6 +135,9 @@ CREATE INDEX IF NOT EXISTS idx_ri_source ON record_index(source_id);
 CREATE INDEX IF NOT EXISTS idx_ri_exact ON record_index(exact_fp);
 CREATE INDEX IF NOT EXISTS idx_ri_norm ON record_index(norm_fp);
 CREATE INDEX IF NOT EXISTS idx_ri_class ON record_index(class_id);
+-- Partial index: only rows that are not ok. Keeps `search --status error`
+-- off a full scan while a healthy vault stores almost no entries for it.
+CREATE INDEX IF NOT EXISTS idx_ri_status ON record_index(id) WHERE status <> 0;
 CREATE INDEX IF NOT EXISTS idx_cd_classification ON classification_dictionary(classification);
 CREATE INDEX IF NOT EXISTS idx_sf_fingerprint ON source_files(fingerprint);
 CREATE INDEX IF NOT EXISTS idx_co_fingerprint ON content_objects(fingerprint);

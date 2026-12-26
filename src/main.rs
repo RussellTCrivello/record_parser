@@ -823,6 +823,19 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             db::checkpoint(&vault.conn).map_err(|e| { eprintln!("error: {}", e); 1 })?;
             vault.conn.execute_batch("ANALYZE; PRAGMA optimize;")
                 .map_err(|e| { eprintln!("error: {}", e); 1 })?;
+            // Bookkeeping retention: jobs, their errors and the storage
+            // time series are append-only, so maintenance is where a long-lived
+            // vault gets its history folded back to size.  Retention is the
+            // vault's own `job_retention` / `stats_retention` (0 = keep all).
+            let (pruned_jobs, pruned_errors, pruned_statistics) =
+                db::prune_bookkeeping(&vault.conn)
+                    .map_err(|e| { eprintln!("error: {}", e); 1 })?;
+            if pruned_jobs + pruned_errors + pruned_statistics > 0 {
+                println!(
+                    "bookkeeping pruned: jobs={} errors={} statistics={}",
+                    pruned_jobs, pruned_errors, pruned_statistics
+                );
+            }
             if a.remove_source_paths {
                 let changed = db::remove_source_paths(&vault.conn, &vault.key)
                     .map_err(|e| { eprintln!("error: {}", e); 1 })?;

@@ -234,6 +234,8 @@ following are written or read by the program itself:
 | `max_display_bytes` | every scan | `classify` | Display truncation applied by the last scan; `classify` reuses it. |
 | `export_retention_days` | you (`config --set`) | `export --prune` | Exports older than this many days are deleted by `--prune`. Unset/`0` = retain forever. |
 | `last_export_at` | every export | — (record) | Unix seconds of the most recent export. |
+| `job_retention` | seeded `200` on new vaults | `optimize`, end of a scan | Finished jobs kept in `processing_jobs` (with their errors); older ones are pruned. `0` keeps everything. A scan prunes only after the table passes twice this value. |
+| `stats_retention` | seeded `500` on new vaults | `optimize` | `storage_statistics` rows kept (newest first). `0` keeps everything. |
 
 Any other keys you set are stored and listed but have no program effect.
 
@@ -1430,10 +1432,17 @@ OPTIONS:
         --vault <PATH>           Vault directory (DATAVAULT_HOME, or <home>/.datavault)
 ```
 
+Bookkeeping retention (`job_retention`, `stats_retention`) is applied here: finished jobs
+older than the newest `job_retention`, their errors, and statistics rows older than the
+newest `stats_retention` are deleted, and the counts are printed when anything was removed.
+A job that has not finished is never pruned.
+
 #### Settings
 
 | Setting | Default | Description |
 |---|---|---|
+| `--compact` | off | Same as `--vacuum`, named for its intent: reclaim free pages left by schema compaction. |
+| `--remove-source-paths` | off | Replace stored source paths with keyed identifiers before the checkpoint. |
 | `--vacuum` | off | After the standard steps, run `VACUUM` (rebuild the database file, reclaiming free pages) and prune orphan `.blk` files not referenced by any `archive_blocks` row; prints reclaimed archive bytes. |
 | `--compact` | off | Same effect as `--vacuum` in the current implementation (the two flags are alternatives that trigger the identical VACUUM + orphan-archive reclaim path). |
 | `--remove-source-paths` | off | Replace every plaintext `source_files.path` with its keyed identifier `hmac:<hex(HMAC-SHA256(vault_key, path))>` and print how many rows changed. **Irreversible** for the stored rows (the plaintext paths cannot be recovered from the vault; re-scanning with `--keep-source-paths` recreates them). |
