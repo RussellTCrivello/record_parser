@@ -452,6 +452,8 @@ fn build_filters(
         limit,
         offset,
         sort: sort.to_string(),
+        after_id: None,
+        with_duplicates: true,
     })
 }
 

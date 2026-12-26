@@ -1998,3 +1998,154 @@ fn organize_artifact_is_a_healthy_usable_database() {
     };
     assert_eq!(summary_columns, vec!["key", "value"]);
 }
+
+// ------------------------------------------- organize: value-level contracts
+
+/// One artifact cell of the record that came from a given corpus line.
+fn organize_cell(conn: &Connection, line: i64, column: &str) -> String {
+    conn.query_row(
+        &format!("SELECT {column} FROM frappe_import WHERE source_line = ?1"),
+        [line],
+        |row| row.get(0),
+    )
+    .unwrap_or_else(|error| panic!("no {column} for line {line}: {error}"))
+}
+
+/// Every value the vault holds must reach the artifact unchanged: letter case,
+/// inner spaces, a `|` that happens to be the export joiner, a URL with query
+/// and fragment, an IPv6 address, and the optional `unknown` column.
+///
+/// The only transformation that may happen is the vault's own scan-time
+/// normalisation (`Example.COM` is stored as `example.com`); the organizer
+/// adds nothing and removes nothing.
+#[test]
+fn organize_copies_every_value_exactly_as_the_vault_holds_it() {
+    let tmp = TempDir::new("organize-verbatim");
+    let corpus = tmp.sub("corpus");
+    fs::write(
+        corpus.join("values.log"),
+        "\
+email=Alice@Example.COM password=p@ss word | with pipe
+username=  ADMIN  password=spaced
+password=phone-pass phone=+31 6 1234 5678
+email=ip@example.com password=ip-pass ip=2001:db8::1
+url=https://example.com/a?b=c#d email=url@example.com password=url-pass
+email=extra@example.com password=ok note=free text value
+",
+    )
+    .unwrap();
+
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["--store-secrets", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "verbatim scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let out_db = tmp.path().join("import.sqlite");
+    let (ok, stdout, stderr) = run_dv(
+        &vault,
+        &[
+            "organize",
+            "--output",
+            out_db.to_str().unwrap(),
+            "--extra-as-unknown",
+        ],
+    );
+    assert!(ok, "organize failed: stdout={stdout} stderr={stderr}");
+
+    let conn = Connection::open(&out_db).unwrap();
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM frappe_import"), 6);
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM import_skipped"), 0);
+
+    // 1. Email keeps its case; the password keeps spaces *and* the joiner.
+    assert_eq!(organize_cell(&conn, 1, "type"), "EMAIL_PASSWORD");
+    assert_eq!(organize_cell(&conn, 1, "email_address"), "Alice@Example.COM");
+    assert_eq!(organize_cell(&conn, 1, "password"), "p@ss word | with pipe");
+
+    // 2. A padded non-password value arrives trimmed, as the app stores it.
+    assert_eq!(organize_cell(&conn, 2, "type"), "USERNAME_PASSWORD");
+    assert_eq!(organize_cell(&conn, 2, "username"), "ADMIN");
+    assert_eq!(organize_cell(&conn, 2, "password"), "spaced");
+
+    // 3. Phone numbers keep their punctuation and spacing.
+    assert_eq!(organize_cell(&conn, 3, "type"), "PHONE_PASSWORD");
+    assert_eq!(organize_cell(&conn, 3, "phone"), "+31 6 1234 5678");
+    assert_eq!(organize_cell(&conn, 3, "password"), "phone-pass");
+
+    // 4. IPv6 addresses are carried through as text.
+    assert_eq!(organize_cell(&conn, 4, "type"), "EMAIL_PASSWORD_IP");
+    assert_eq!(organize_cell(&conn, 4, "ipv4_or_ipv6"), "2001:db8::1");
+
+    // 5. A URL keeps its path, query and fragment; the domain it implies is
+    //    stored lower-cased by the scan, and reaches the artifact that way.
+    assert_eq!(organize_cell(&conn, 5, "type"), "URL_DOMAIN_EMAIL_PASSWORD");
+    assert_eq!(organize_cell(&conn, 5, "url_name"), "https://example.com/a?b=c#d");
+    assert_eq!(organize_cell(&conn, 5, "domain_name"), "example.com");
+    assert_eq!(organize_cell(&conn, 5, "password"), "url-pass");
+
+    // 6. Non-credential data goes to `unknown` only when asked for.
+    assert_eq!(organize_cell(&conn, 6, "type"), "EMAIL_PASSWORD");
+    assert_eq!(organize_cell(&conn, 6, "unknown"), "free text value");
+
+    // The joiner appears in the password cell because the source value has it,
+    // never because two values were joined into one cell.
+    assert_eq!(
+        count_where(
+            &conn,
+            "SELECT COUNT(*) FROM frappe_import WHERE url_name LIKE '% | %' \
+             OR domain_name LIKE '% | %' OR email_address LIKE '% | %' \
+             OR username LIKE '% | %' OR phone LIKE '% | %' \
+             OR ipv4_or_ipv6 LIKE '% | %' OR unknown LIKE '% | %'"
+        ),
+        0
+    );
+}
+
+/// The 140-character ceiling the app enforces (`len(value) > 140`, counted in
+/// code points) holds end to end: a value at the limit is imported, one over
+/// it is dropped, and the record still produces its row.
+#[test]
+fn organize_enforces_the_value_length_ceiling() {
+    let tmp = TempDir::new("organize-length");
+    let corpus = tmp.sub("corpus");
+    let base = "https://example.com/";
+    let keep = format!("{}{}", base, "u".repeat(140 - base.len()));
+    let drop = format!("{}{}", base, "u".repeat(141 - base.len()));
+    assert_eq!(keep.chars().count(), 140);
+    assert_eq!(drop.chars().count(), 141);
+    fs::write(
+        corpus.join("lengths.log"),
+        format!(
+            "url={keep} email=kept140@example.com password=ok\n\
+             url={drop} email=drop141@example.com password=ok\n"
+        ),
+    )
+    .unwrap();
+
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["--store-secrets", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "length scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let out_db = tmp.path().join("import.sqlite");
+    let (ok, stdout, stderr) =
+        run_dv(&vault, &["organize", "--output", out_db.to_str().unwrap()]);
+    assert!(ok, "organize failed: stdout={stdout} stderr={stderr}");
+
+    let conn = Connection::open(&out_db).unwrap();
+    assert_eq!(count_where(&conn, "SELECT COUNT(*) FROM frappe_import"), 2);
+    assert_eq!(organize_cell(&conn, 1, "type"), "URL_DOMAIN_EMAIL_PASSWORD");
+    assert_eq!(organize_cell(&conn, 1, "url_name").chars().count(), 140);
+    // The over-long value is dropped, the rest of the record is imported.
+    assert_eq!(organize_cell(&conn, 2, "type"), "DOMAIN_EMAIL_PASSWORD");
+    assert_eq!(organize_cell(&conn, 2, "url_name"), "");
+    assert_eq!(
+        count_where(
+            &conn,
+            "SELECT COUNT(*) FROM organize_summary \
+             WHERE key = 'rejected_value_too_long' AND value = '1'"
+        ),
+        1
+    );
+}

@@ -498,3 +498,93 @@ Consequence, stated plainly: the organizer no longer distinguishes a real
 are written as `[REDACTED]`. A Frappe import from a `--no-store-secrets` vault
 will therefore contain placeholder passwords. Rescan with retention on
 (`scan --force`, without `--no-store-secrets`) if exact values are wanted.
+
+## Addendum — 2026-12-26 (fourth pass): upstream parity, full-field verification, streaming
+
+Two asks: verify *every* element (URL, domain, email, username, phone, password,
+IP, unknown) precisely, and make processing fast, memory-flat and scalable.
+
+### 1. Value rules are now pinned to the Frappe app, not to our reading of it
+
+`tools/frappe_parity.py` imports the app's own `datavault_config.py` (with only
+the `_()` translation stubbed), calls `normalize_value`, `lookup_value_key`,
+`get_visible_fields`, `get_irrelevant_fields` and reads `TYPE_FIELDS`, and
+writes `tests/fixtures/frappe_parity.tsv` — 56 type rows, 61 derivation rows,
+112 visibility rows and 399 (field, value) rows covering trimming, Unicode case
+(`İ`, `ß`, `ẞ`, `Σ`), astral characters, the 140-code-point limit at 139/140/141,
+NUL, and 30 IP shapes. The unit test
+`frappe_value_rules_match_the_upstream_app` replays it, so the fixture is the
+contract and any drift fails CI.
+
+It found two real divergences, both fixed:
+
+| Divergence | Upstream | Was | Now |
+|---|---|---|---|
+| `"\u001cabc\u001f"` trimming | `str.strip()` removes U+001C–U+001F | Rust `trim()` kept them | `frappe_trim` matches Python's `str.isspace()` set |
+| IPv6 zone id | `ipaddress.ip_address("fe80::1%eth0")` is valid | rejected (only `std::net` syntax accepted) | RFC 4007 `%zone` accepted; `::1%`, `a%eth%0` and IPv4-with-scope still rejected |
+
+Unchanged and re-verified: 56 types in order with identical field tuples, type
+derivation (sets that match no combination stay empty), forced-type visibility
+(the type's own fields plus the optional `unknown`), password keeps whitespace,
+non-passwords are trimmed, blank is absent, 140 counted in code points, NUL
+rejected, dedupe case-insensitive for domain/email/IP only.
+
+### 2. End-to-end value verification
+
+New e2e tests (22 e2e tests in total, 81 in the suite):
+
+| Test | What it pins |
+|---|---|
+| `organize_copies_every_value_exactly_as_the_vault_holds_it` | Email case (`Alice@Example.COM`), a password containing spaces and the ` \| ` joiner, a padded username (`  ADMIN  ` → `ADMIN`), phone punctuation (`+31 6 1234 5678`), IPv6 text (`2001:db8::1`), a URL with query and fragment, `example.com` domain as the *vault* stores it, and `unknown` with `--extra-as-unknown`; plus no non-password cell ever contains the joiner |
+| `organize_enforces_the_value_length_ceiling` | A 140-character URL is imported, a 141-character one is dropped, the record still produces its row, and `rejected_value_too_long=1` |
+
+### 3. Throughput, memory and scalability
+
+Method: 2-vCPU sandbox, release build, `bench`-style credential corpus (5
+fields per line: url, email, username, password, ip), vaults scanned with
+`--store-secrets`, medians of 3 runs (full) / 2 runs (dry), peak RSS from
+`RUSAGE_CHILDREN` in a fresh process per run, both binaries built from the same
+toolchain (baseline = `0580225`).
+
+| Workload | Baseline | Now | Delta |
+|---|---|---|---|
+| 200k records → 260,250 rows | 7.9 s, 410 MiB | **5.7 s, 117 MiB** | 1.39× faster, 3.5× less memory |
+| 400k records → 520,368 rows | 15.5 s, 806 MiB | **10.3 s, 158 MiB** | 1.50× faster, 5.1× less memory |
+| 200k records, `--dry-run` | 5.9 s, 410 MiB | **3.9 s, 30 MiB** | 1.5× faster, 13× less memory |
+| 400k records, `--dry-run` | — | 7.4 s, 30 MiB | memory flat in records |
+| Artifacts | 170,110,976 B | 170,110,976 B | **byte-identical** (`cmp`), `PRAGMA integrity_check` ok |
+
+The artifact bytes are identical at both scales, so the speedup changes nothing
+observable. What changed:
+
+1. **Keyset paging instead of one materialized result set.** `Filters` gained
+   `after_id` (`r.id > ?`) and `with_duplicates`; `organize` walks the vault in
+   4,096-record pages and turns off the duplicate-fingerprint pass it never
+   reads. `OFFSET` was rejected on purpose: it is quadratic in page count.
+2. **A reader thread with a bounded hand-off.** rusqlite's `Connection` is
+   `Send` but not `Sync`, so the reader owns a second handle to the same vault
+   and pushes pages through a `sync_channel(2)`. Page order is fixed by `id`,
+   so output stays deterministic; memory is bounded by two pages.
+3. **Build-optimized staging database.** `journal_mode=OFF`,
+   `synchronous=OFF`, `temp_store=MEMORY`, `cache_size=64 MiB`,
+   `locking_mode=EXCLUSIVE` — safe because the staging file is scratch space
+   that is never observed; durability comes from one `fsync` of the finished
+   file (plus the parent directory) before the rename, which the previous code
+   already did.
+4. **No per-row clones.** `push_row` takes the planned row by value and the
+   source path as an `Arc<str>`, so a record with many rows allocates its path
+   once.
+
+Rejected after measurement: parallel dictionary decryption with rayon inside
+`query_records` (5.2–5.6 s — slower, both cores were already busy); larger page
+and batch constants (below noise). The remaining time is 85% vault read +
+planning (measured: `--dry-run` 3.9 s of 5.7 s), which is CPU-bound on the
+row decode and value decryption; the cipher and vault schema are out of scope
+here.
+
+### 4. Suite state
+
+`cargo test` → 81 passed (55 unit, 2 migration, 22 regression, 2 report), 0
+failed. `cargo build --release` → 0 warnings. `datavault organize --help` is
+unchanged (no new flags). The two pre-existing release-only timing tests noted
+in the previous addendum are untouched by this pass.

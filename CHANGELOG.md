@@ -27,17 +27,31 @@
     source is imported as that text, and a vault scanned with
     `--no-store-secrets` imports its placeholders the same way.
   - Rows stream into the staging file in batches of 10,000, so peak memory no
-    longer grows with the output (measured on a 500,000-record vault: 917 MiB
-    instead of 1213 MiB peak, same wall time). Replacing a locked destination
-    is retried, a finished artifact is kept rather than destroyed, and staging
-    files from interrupted runs are swept by the next successful run.
+    longer grows with the output. Replacing a locked destination is retried, a
+    finished artifact is kept rather than destroyed, and staging files from
+    interrupted runs are swept by the next successful run.
+  - The vault is streamed in `id`-ordered keyset pages (never `OFFSET`
+    re-walks) with a reader thread filling the next page while the current one
+    is planned, so peak memory no longer grows with the *vault* either:
+    measured 200,000 records / 260,250 rows in 5.7 s at 117 MiB (was 7.9 s /
+    410 MiB) and 400,000 records / 520,368 rows in 10.3 s at 158 MiB (was
+    15.5 s / 806 MiB), with byte-identical artifacts. The staging database is
+    built with `journal_mode=OFF`/`synchronous=OFF` and fsynced once before the
+    atomic rename, which is what removes the fsync bottleneck.
+  - Value handling is pinned to the Frappe app's own rules: `tools/frappe_parity.py`
+    executes the app's `datavault_config.py` and writes
+    `tests/fixtures/frappe_parity.tsv` (56 types, 399 value pairs, visibility,
+    derivation), replayed by a unit test. Two divergences it caught are fixed:
+    Python's `str.strip()` also trims U+001C–U+001F, and
+    `ipaddress.ip_address()` accepts an IPv6 `%zone` suffix.
   - `cargo test --bin datavault organize` covers the type table, value
-    normalization, expansion/capping, skip reasons, verbatim values, batching and
-    atomic replacement (16 unit tests, including a round trip over all 56
-    types); `tests/regression_e2e.rs` adds eight end-to-end tests (row/skip
-    contract, no values on stdout/stderr under every flag, atomic replacement,
-    capping, dry run, verbatim placeholder import, unchanged vault, artifact
-    health).
+    normalization, expansion/capping, skip reasons, verbatim values, batching,
+    atomic replacement and upstream value parity (17 unit tests, including a
+    round trip over all 56 types); `tests/regression_e2e.rs` adds ten
+    end-to-end tests (row/skip contract, no values on stdout/stderr under every
+    flag, atomic replacement, capping, dry run, verbatim placeholder import,
+    every field copied exactly as the vault holds it, the 140-character
+    ceiling, unchanged vault, artifact health).
 
 
 ## [2.0.0] — 2026-12-19

@@ -19,6 +19,16 @@ pub struct Filters {
     pub limit: usize,
     pub offset: usize,
     pub sort: String,
+    /// Keyset cursor: only rows with `id` greater than this are returned.
+    ///
+    /// `OFFSET` re-walks the result set for every page (quadratic on a large
+    /// vault); `organize` streams a whole vault page by page and uses this
+    /// instead.  Combine with `sort: "id"` (the default) for a stable order.
+    pub after_id: Option<i64>,
+    /// Compute `duplicate_kind`.  It costs a grouped pass over every
+    /// fingerprint in the result set, so callers that only want the values
+    /// (`organize`) switch it off.
+    pub with_duplicates: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +75,10 @@ pub fn query_records(conn: &rusqlite::Connection, key: &[u8], f: &Filters) -> Re
             "r.norm_fp IN (SELECT norm_fp FROM record_index GROUP BY norm_fp HAVING COUNT(*) > 1)"
                 .to_string(),
         );
+    }
+    if let Some(after_id) = f.after_id {
+        conditions.push("r.id > ?".to_string());
+        values.push(Value::Integer(after_id));
     }
 
     let order = match f.sort.as_str() {
@@ -155,8 +169,11 @@ pub fn query_records(conn: &rusqlite::Connection, key: &[u8], f: &Filters) -> Re
     // fingerprints present in the result set. Counts still reflect the
     // whole table (the IN clause selects every row with those
     // fingerprints), so `duplicate_kind` matches the old full GROUP BY.
+    // Skipped entirely when the caller does not want it: it is a grouped
+    // pass over every fingerprint, and `organize` never reads the result.
+    let want_duplicates = f.with_duplicates || f.duplicate;
     let mut duplicate_norm: HashSet<Vec<u8>> = HashSet::new();
-    {
+    if want_duplicates {
         let mut selected: Vec<Vec<u8>> = base.iter().map(|row| row.7.clone()).collect();
         selected.sort();
         selected.dedup();
@@ -188,7 +205,11 @@ pub fn query_records(conn: &rusqlite::Connection, key: &[u8], f: &Filters) -> Re
                 .collect(),
             None => Vec::new(),
         };
-        let duplicate_kind = if duplicate_norm.contains(&norm_fp) { Some(3) } else { None };
+        let duplicate_kind = if want_duplicates && duplicate_norm.contains(&norm_fp) {
+            Some(3)
+        } else {
+            None
+        };
         out.push(RecordRow {
             id, path, line_no, classification, tags, confidence, fields, duplicate_kind,
         });

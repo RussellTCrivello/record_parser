@@ -796,6 +796,15 @@ datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra
   counted per reason (`rejected_value_too_long`, `rejected_value_unstorable`,
   `rejected_value_invalid_ip`) — never echoed. No value is rejected for its
   text.
+- **Streaming reads.** The vault is read in `id`-ordered pages through the same
+  reader `search`/`export` use, with a keyset cursor (`id > last`) rather than
+  `OFFSET`, so the cost per page stays constant on a large vault. A reader
+  thread fills the next page while the current one is planned and written, and
+  only two pages exist at a time: peak memory is a few MiB plus the write
+  buffer, independent of vault size (measured 158 MiB on a 400,000-record
+  vault, against 806 MiB when the whole result set was materialized). The
+  reader also skips the duplicate-fingerprint pass, which `organize` never
+  reads.
 - **Atomic replacement.** Rows stream into a hidden staging file beside the
   output in batches of 10,000, so peak memory stays flat however many rows a
   vault produces. The staging file is flushed, closed, and only then renamed
@@ -806,7 +815,24 @@ datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra
   leaves an existing `--output` byte-identical; a successful run replaces the
   file wholesale and sweeps staging files left by earlier interrupted runs.
   The finished file is created owner-only (`0600`) on Unix because it holds
-  plaintext passwords. `--dry-run` creates nothing.
+  plaintext passwords. `--dry-run` creates nothing. The staging database is
+  built with `journal_mode=OFF`, `synchronous=OFF`, `temp_store=MEMORY`,
+  `cache_size=64 MiB` and `locking_mode=EXCLUSIVE`: it is scratch space and is
+  never observed half-written, so per-transaction journalling and fsync buy
+  nothing. Durability is provided once, at the end — the completed file is
+  fsynced, closed, renamed, and the parent directory is fsynced. A crash at any
+  point during the build leaves a staging file that the next successful run
+  sweeps, and an untouched `--output`.
+- **Value rules match the app.** `tools/frappe_parity.py` executes the Frappe
+  app's own `datavault_config.py` and writes
+  `tests/fixtures/frappe_parity.tsv`: 399 (field, value) pairs plus every
+  combination type, its visibility set, and type derivation. The unit test
+  `frappe_value_rules_match_the_upstream_app` replays that fixture, so trimming
+  (Python's `str.strip()` also treats U+001C–U+001F as whitespace), code-point
+  counting for the 140-character limit, Unicode case folding for dedupe, NUL
+  rejection, and IP syntax — including an RFC 4007 `%zone` suffix, which
+  `std::net` does not parse — cannot drift from the importer. Regenerate the
+  fixture when the app's rules change.
 - **Values are never printed.** The summary reports counts and reasons only
   (`organize: records_read=… organized=… skipped=… rows=… planned_rows=…
   capped_rows=… capped_records=…`, then `skip reasons:`, `pruned values:`,

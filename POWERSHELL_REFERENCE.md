@@ -280,8 +280,11 @@ list. Records without a password or without an identifier are written to
 `import_skipped` with the reason `missing_password` or `missing_identifier`.
 Values are imported verbatim: a password that is literally `[REDACTED]` is
 imported as that text, and a `--no-store-secrets` vault imports its
-placeholders the same way. Rows stream into a staging file (batched) and the
-destination is replaced only after the artifact is complete. On Unix the
+placeholders the same way. The vault is streamed in `id`-ordered pages (a reader thread fills the next
+page while the current one is written), so memory stays flat in both the vault
+size and the row count — 400,000 records peak at 158 MiB. Rows stream into a
+staging file (batched) and the destination is replaced only after the artifact
+is complete and fsynced. On Unix the
 artifact is created owner-only (`0600`) because it holds plaintext passwords.
 The command prints counts and reasons only — never a value. Exit codes: `0`
 success, `1` vault cannot be opened or artifact cannot be written, `2` invalid

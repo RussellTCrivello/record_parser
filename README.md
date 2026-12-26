@@ -287,6 +287,15 @@ datavault is built to use the hardware it runs on:
 - **Search** — metadata search decrypts field dictionaries in chunks and issues
   one grouped query per chunk; content search fans out across rayon workers
   with context and redaction applied only to printed lines.
+- **Organize** — the vault is streamed in `id`-ordered keyset pages (no
+  `OFFSET` re-walks), a reader thread fills the next page while the current one
+  is planned and inserted, and rows go into the staging artifact in 10,000-row
+  transactions built with `journal_mode=OFF`/`synchronous=OFF` so the build is
+  not fsync-bound; the completed file is fsynced and renamed once, so a crash
+  never exposes a partial artifact. Measured on a 2-vCPU sandbox: 200,000
+  records / 260,250 rows in 5.7 s at 117 MiB peak (was 7.9 s / 410 MiB), and
+  400,000 records / 520,368 rows in 10.3 s at 158 MiB (was 15.5 s / 806 MiB) —
+  byte-identical artifacts either way.
 - **Verify** — integrity checks hash chunks and DEFLATE streams in parallel.
 - **Export** — row/cell rendering and sheet XML generation run across cores;
   output order is preserved byte-for-byte.
