@@ -4,6 +4,27 @@
 
 ### Added
 
+- `tools/verify_extract.py`, second pass (portability and diagnosis):
+  - it runs each test target separately (`--bin datavault`, `--test
+    migration_e2e`, `--test regression_e2e`, `--test report_e2e`), so one
+    failing target no longer hides the other three;
+  - when a test fails it prints the failing test names with the panic line and
+    the assertion, instead of a bare "test failed";
+  - the binary is resolved as the OS names it (`datavault.exe` on Windows), the
+    existence check happens *after* the build, and a missing binary ends the run
+    with a result line instead of a traceback (a command that cannot start is a
+    failed command, not a crash);
+  - peak RSS is measured on Windows through `psapi` (`GetProcessMemoryInfo`) as
+    well as through `/proc` on Linux, and a platform that reports nothing is
+    marked `skip`, never a vacuous pass;
+  - the environment section prints `core.autocrlf` and whether the embedded data
+    files were checked out with CRLF, because that changes the compiled binary
+    rather than just the diff.
+- `.gitattributes` pins the files the build embeds (`data/public_suffix_list.dat`,
+  `tests/fixtures/frappe_parity.tsv`, `migrations/*.sql`) as `-text`: with
+  `core.autocrlf=true` a text checkout would compile CRLF into the binary and
+  make behaviour depend on a developer's git configuration.
+
 - `datavault extract` restructuring (one module per pipeline stage:
   `src/extract/{mod,sanitize,layout,url,tokens,psl,emit}.rs`) plus two new
   stages:
