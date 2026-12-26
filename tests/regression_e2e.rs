@@ -2149,3 +2149,343 @@ fn organize_enforces_the_value_length_ceiling() {
         1
     );
 }
+
+// --------------------------------------------- structured extract (JSONL)
+
+/// `extract` reads files directly: no vault, no scan, no database.
+fn run_extract(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(bin())
+        .args(args)
+        .output()
+        .expect("run datavault extract");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Just enough JSON reading for assertions: the artifact is one object per
+/// line with flat string/number/null fields, so a field lookup needs no parser.
+fn json_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{}\":", key);
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    if let Some(stripped) = rest.strip_prefix("null") {
+        let _ = stripped;
+        return None;
+    }
+    if let Some(stripped) = rest.strip_prefix('"') {
+        // Values never contain an unescaped quote here; the extractor escapes
+        // them, so scan to the first quote that is not preceded by a backslash.
+        let bytes = stripped.as_bytes();
+        let mut escaped = false;
+        for (index, byte) in bytes.iter().enumerate() {
+            match (escaped, *byte) {
+                (false, b'\\') => escaped = true,
+                (false, b'"') => return Some(&stripped[..index]),
+                _ => escaped = false,
+            }
+        }
+        return None;
+    }
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .expect("artifact readable")
+        .lines()
+        .map(|line| line.to_string())
+        .collect()
+}
+
+/// The six primary structures, exactly one identifier each, every URL field
+/// decomposed, passwords lossless -- driven through the real CLI.
+#[test]
+fn extract_classifies_real_records_end_to_end() {
+    let tmp = TempDir::new("extract");
+    let input = tmp.path().join("records.txt");
+    fs::write(
+        &input,
+        "https://accounts.google.com/signin|user@example.com|hunter2\n\
+         user@example.com|hunter2\n\
+         https://mail.example.co.uk/x|+31 6 1234 5678|secret\n\
+         +1 415 555 0100:pw\n\
+         https://portal.company.org:8080/app|john_doe|pa:ss|word\n\
+         john_doe:pw\n\
+         URL=https://example.com/login | EMAIL=user@example.org | PASS=p@ss:w0rd\n",
+    )
+    .unwrap();
+    let out = tmp.path().join("out.jsonl");
+    let (ok, stdout, stderr) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ]);
+    assert!(ok, "extract failed: {stdout}{stderr}");
+
+    let lines = read_lines(&out);
+    assert_eq!(lines.len(), 7, "every record is written: {lines:#?}");
+    let types: Vec<&str> = lines
+        .iter()
+        .map(|line| json_field(line, "record_type").unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        vec![
+            "URL_EMAIL_PASSWORD",
+            "EMAIL_PASSWORD",
+            "URL_PHONE_PASSWORD",
+            "PHONE_PASSWORD",
+            "URL_USERNAME_PASSWORD",
+            "USERNAME_PASSWORD",
+            "URL_EMAIL_PASSWORD",
+        ]
+    );
+
+    // Exactly one identifier field is populated per record.
+    for line in &lines {
+        let populated = ["email", "phone_original", "username"]
+            .iter()
+            .filter(|key| json_field(line, key).is_some())
+            .count();
+        assert_eq!(populated, 1, "one identifier per record: {line}");
+    }
+
+    // URL decomposition, including the registrable domain.
+    assert_eq!(json_field(&lines[0], "domain"), Some("google.com"));
+    assert_eq!(json_field(&lines[0], "subdomain"), Some("accounts"));
+    assert_eq!(json_field(&lines[0], "url_original"), Some("https://accounts.google.com/signin"));
+    assert_eq!(json_field(&lines[0], "path"), Some("/signin"));
+    assert_eq!(json_field(&lines[2], "domain"), Some("example.co.uk"));
+    assert_eq!(json_field(&lines[2], "subdomain"), Some("mail"));
+    assert_eq!(json_field(&lines[2], "phone_normalized"), Some("+31612345678"));
+    assert_eq!(json_field(&lines[3], "phone_normalized"), Some("+14155550100"));
+
+    // Absent URL: every URL field is null (never "" and never invented).
+    for key in [
+        "url_original", "url_normalized", "hostname", "domain", "subdomain", "scheme", "port",
+        "path", "query", "fragment",
+    ] {
+        assert_eq!(json_field(&lines[1], key), None, "{key} must be null without a URL");
+    }
+    assert_eq!(json_field(&lines[1], "scheme"), None);
+
+    // Ports and non-default schemes survive.
+    assert_eq!(json_field(&lines[4], "port"), Some("8080"));
+    assert_eq!(json_field(&lines[4], "domain"), Some("company.org"));
+
+    // A password that contains the delimiter is kept whole and flagged.
+    assert_eq!(json_field(&lines[4], "password"), Some("pa:ss|word"));
+    assert_eq!(json_field(&lines[4], "classification_status"), Some("NEEDS_REVIEW"));
+    assert_eq!(json_field(&lines[4], "review_required"), Some("true"));
+
+    // Labelled form: `PASS=` wins over the delimiter split.
+    assert_eq!(json_field(&lines[6], "password"), Some("p@ss:w0rd"));
+    assert_eq!(json_field(&lines[6], "email"), Some("user@example.org"));
+    assert_eq!(json_field(&lines[6], "source_format"), Some("labelled"));
+
+    // Nothing recognizable from the input may appear in the summary.
+    for secret in ["hunter2", "secret", "p@ss:w0rd", "john_doe", "user@example.com"] {
+        assert!(!stdout.contains(secret), "summary leaked {secret}: {stdout}");
+    }
+    assert!(stdout.contains("verified=ok"), "artifact verified: {stdout}");
+    assert!(stdout.contains("public_suffix: rules="), "{stdout}");
+}
+
+/// The artifact is deterministic and complete: same input, same bytes; and
+/// CRLF line endings behave exactly like LF.
+#[test]
+fn extract_is_deterministic_and_handles_crlf() {
+    let tmp = TempDir::new("extractdet");
+    let lf = tmp.path().join("lf.txt");
+    let crlf = tmp.path().join("crlf.txt");
+    let body = "user@example.com:hunter2\nhttps://example.com/x|bob|pw\n";
+    fs::write(&lf, body).unwrap();
+    fs::write(&crlf, body.replace('\n', "\r\n")).unwrap();
+
+    let out_a = tmp.path().join("a.jsonl");
+    let out_b = tmp.path().join("b.jsonl");
+    let out_crlf = tmp.path().join("c.jsonl");
+    for (input, out) in [(&lf, &out_a), (&lf, &out_b), (&crlf, &out_crlf)] {
+        let (ok, stdout, stderr) = run_extract(&[
+            "extract",
+            input.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+        ]);
+        assert!(ok, "extract failed: {stdout}{stderr}");
+    }
+
+    let a = read_lines(&out_a);
+    let b = read_lines(&out_b);
+    assert_eq!(a, b, "two runs over the same input must agree byte for byte");
+    // source_file differs, so compare everything else.
+    let crlf_fields: Vec<(Option<String>, Option<String>)> = read_lines(&out_crlf)
+        .iter()
+        .map(|line| {
+            (
+                json_field(line, "password").map(|v| v.to_string()),
+                json_field(line, "raw_record").map(|v| v.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        crlf_fields,
+        vec![
+            (Some("hunter2".to_string()), Some("user@example.com:hunter2".to_string())),
+            (Some("pw".to_string()), Some("https://example.com/x|bob|pw".to_string())),
+        ],
+        "a trailing CR is a line ending, not part of the password"
+    );
+}
+
+/// `--valid-only` drops the flagged records and says how many; the artifact
+/// verifies against the number written.
+#[test]
+fn extract_valid_only_filters_and_counts() {
+    let tmp = TempDir::new("extractvalid");
+    let input = tmp.path().join("mixed.txt");
+    fs::write(
+        &input,
+        "user@example.com:hunter2\n\
+         user@example.com:a:b:c\n\
+         this line is prose and nothing else\n",
+    )
+    .unwrap();
+    let out = tmp.path().join("valid.jsonl");
+    let (ok, stdout, stderr) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--valid-only",
+    ]);
+    assert!(ok, "extract failed: {stdout}{stderr}");
+    let lines = read_lines(&out);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(json_field(&lines[0], "password"), Some("hunter2"));
+    assert!(stdout.contains("filtered=2"), "filtered records are counted: {stdout}");
+    assert!(stdout.contains("records=1"), "{stdout}");
+}
+
+/// `--record-limit` stops early without producing a partial last line, and a
+/// line longer than `--max-line-bytes` is truncated *and* flagged.
+#[test]
+fn extract_limits_and_truncation_are_disclosed() {
+    let tmp = TempDir::new("extractlimit");
+    let input = tmp.path().join("many.txt");
+    let mut body = String::new();
+    for index in 0..10 {
+        body.push_str(&format!("user{}@example.com:pw{}\n", index, index));
+    }
+    fs::write(&input, body).unwrap();
+    let out = tmp.path().join("limit.jsonl");
+    let (ok, stdout, stderr) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--record-limit",
+        "3",
+        "--no-duplicate-scan",
+    ]);
+    assert!(ok, "extract failed: {stdout}{stderr}");
+    assert_eq!(read_lines(&out).len(), 3);
+
+    let long = tmp.path().join("long.txt");
+    let mut huge = String::from("https://example.com/");
+    huge.push_str(&"a".repeat(5000));
+    huge.push_str("|user@example.com|pw\n");
+    fs::write(&long, &huge).unwrap();
+    let out_long = tmp.path().join("long.jsonl");
+    let (ok, stdout, stderr) = run_extract(&[
+        "extract",
+        long.to_str().unwrap(),
+        "--output",
+        out_long.to_str().unwrap(),
+        "--max-line-bytes",
+        "4096",
+    ]);
+    assert!(ok, "extract failed: {stdout}{stderr}");
+    let lines = read_lines(&out_long);
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains("\"line_truncated\""),
+        "truncation must be flagged: {}",
+        lines[0]
+    );
+    assert!(stdout.contains("line_truncated=1"), "{stdout}");
+}
+
+/// Duplicate analysis flags without merging: three levels, three records kept.
+#[test]
+fn extract_flags_duplicates_without_merging() {
+    let tmp = TempDir::new("extractdup");
+    let input = tmp.path().join("dups.txt");
+    fs::write(
+        &input,
+        "https://example.com/login|user@example.com|pw\n\
+         user@example.com|pw\n\
+         user@example.com|other\n\
+         https://other.example.org/x|user@example.com|pw\n",
+    )
+    .unwrap();
+    let out = tmp.path().join("dups.jsonl");
+    let (ok, stdout, stderr) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ]);
+    assert!(ok, "extract failed: {stdout}{stderr}");
+    let lines = read_lines(&out);
+    assert_eq!(lines.len(), 4, "duplicates are never merged: {lines:#?}");
+    let second = &lines[1];
+    assert!(second.contains("duplicate_exact") || second.contains("duplicate_same_account"));
+    assert!(
+        json_field(&lines[2], "password") == Some("other"),
+        "different passwords stay separate records"
+    );
+    assert!(lines[3].contains("\"identifier_seen_on_other_domain\""));
+    assert!(stdout.contains("duplicates: records_flagged="), "{stdout}");
+    // A password is never an identifier: `pw` is not reported as an account.
+    assert_eq!(json_field(&lines[1], "username"), None);
+}
+
+/// A file that is not there fails loudly instead of writing an empty artifact,
+/// and no staging files are left behind on success.
+#[test]
+fn extract_reports_missing_input_and_leaves_no_staging_files() {
+    let tmp = TempDir::new("extractmissing");
+    let out = tmp.path().join("out.jsonl");
+    let (ok, _stdout, stderr) = run_extract(&[
+        "extract",
+        tmp.path().join("nope.txt").to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ]);
+    assert!(!ok);
+    assert!(stderr.contains("does not exist"), "{stderr}");
+
+    let input = tmp.path().join("ok.txt");
+    fs::write(&input, "user@example.com:pw\n").unwrap();
+    let (ok, stdout, stderr) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert!(ok, "extract failed: {stdout}{stderr}");
+    assert!(stdout.is_empty(), "--quiet prints no summary: {stdout}");
+    let leftovers: Vec<String> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "staging files left behind: {leftovers:?}");
+}

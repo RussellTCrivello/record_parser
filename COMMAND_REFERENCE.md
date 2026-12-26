@@ -47,6 +47,7 @@ SUBCOMMANDS:
     control     Pause, resume, or cancel a running job
     dedup       Recompute file/record/normalized duplicate groups
     export      Generate a CSV or XLSX export on demand (never a permanent copy)
+    extract     Extract structured, classified records from raw text into JSON Lines
     help        Print this message or the help of the given subcommand(s)
     import      Scan an explicit list of files into the vault
     index       Rebuild duplicate groups and SQLite query statistics
@@ -843,6 +844,155 @@ datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra
   `--max-expansions 0`).
 
 
+### `extract` — structured, classified records out of raw text
+
+```text
+datavault-extract 
+Extract structured, classified records from raw text into JSON Lines
+
+USAGE:
+    datavault extract [OPTIONS] --output <PATH> [PATH]...
+
+ARGS:
+    <PATH>...    Files or directories to read (one record per line)
+
+OPTIONS:
+    -h, --help                  Print help information
+        --max-line-bytes <N>    Maximum bytes read from one line; longer lines are truncated and
+                                flagged [default: 65536]
+        --no-duplicate-scan     Skip duplicate analysis (faster; no duplicate notes)
+    -o, --output <PATH>         Output JSON Lines file; written to a temp file and renamed when
+                                complete
+        --quiet                 Suppress the summary
+        --record-limit <N>      Stop after N records (0 = no limit); stopping early is reported
+                                [default: 0]
+        --valid-only            Write only records that need no review (VALID /
+                                VALID_WITH_WARNINGS); the rest are counted
+        --vault <PATH>          Vault directory (DATAVAULT_HOME, or <home>/.datavault)
+```
+
+#### Settings
+
+| Setting | Default | Description |
+|---|---|---|
+| `-o`, `--output <PATH>` | *(required)* | Destination JSON Lines file. Parent directories are created. The file is built in a hidden staging file beside it (`.<name>.<pid>.tmp`) and renamed into place only once every record is written and the file has been read back and counted. |
+| `<PATH>...` | *(required)* | Files and/or directories. A directory is walked recursively in sorted order, so the output is deterministic. A path that does not exist exits 1 *before* anything is written. |
+| `--record-limit <N>` | `0` (no limit) | Stop after `N` written records. Reaching the limit prints `extract: stopped at the record limit of N records; the input was not exhausted`, so a truncated run can never be mistaken for a complete one. |
+| `--valid-only` | off | Write only records that need no human review (`classification_status` `VALID` or `VALID_WITH_WARNINGS`). Everything else is dropped and counted in `filtered=`. |
+| `--no-duplicate-scan` | off | Skip the duplicate analysis. The artifact then carries no `duplicate_*` notes. |
+| `--max-line-bytes <N>` | `65536` | Bytes read from a single line. A longer line is cut at the boundary (never mid-UTF-8 sequence, because the cut is at a byte boundary and the tail is replaced lossily), marked `line_truncated`, and counted. Minimum 16. |
+| `--quiet` | off | Print no summary (the artifact is still written and verified). |
+
+#### Examples
+
+```text
+# Classify a dump into JSON Lines
+datavault extract ./dump.txt --output ./records.jsonl
+
+# A directory tree, only the records that need no review
+datavault extract ./corpus --output ./records.jsonl --valid-only
+
+# Fast pass without duplicate analysis, at most 10,000 records
+datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record-limit 10000
+```
+
+#### The record schema (27 keys, in this order)
+
+| Key | Type | Meaning |
+|---|---|---|
+| `record_id` | integer | 1-based, contiguous, in output order. |
+| `record_type` | string | `URL_EMAIL_PASSWORD`, `EMAIL_PASSWORD`, `URL_PHONE_PASSWORD`, `PHONE_PASSWORD`, `URL_USERNAME_PASSWORD`, `USERNAME_PASSWORD`, or `UNCLASSIFIED`. |
+| `source_format` | string | `delimiter_pipe`, `delimiter_semicolon`, `delimiter_comma`, `delimiter_space`, `delimiter_colon`, `labelled`, `unparsable`, or `empty`. |
+| `source_line` | integer | 1-based line number in `source_file`. |
+| `url_original` | string \| null | The URL exactly as it appeared in the record. Never rewritten. |
+| `url_normalized` | string \| null | Lower-cased scheme/host, host in A-labels, IPv6 hosts bracketed. No scheme invention, no default-port stripping, no trailing-slash insertion. |
+| `hostname` | string \| null | Host as written, lower-cased, without a trailing dot. IP literals are canonical (`2001:db8::1`, no brackets). |
+| `domain` | string \| null | Registrable domain (public suffix + one label) from the vendored Public Suffix List. **`null` when it cannot be determined** (`localhost`, `co.uk`, any IP) — never inferred. |
+| `subdomain` | string \| null | Everything before the registrable domain; `null` when there is nothing. |
+| `scheme` | string \| null | Lower-cased scheme; `null` when the record wrote none. |
+| `port` | integer \| null | Port when one was written. Default ports are not added and not removed. |
+| `path`, `query`, `fragment` | string \| null | Exactly as written, without their delimiter. |
+| `identifier_type` | string | `EMAIL`, `PHONE`, `USERNAME`, `UNCLASSIFIED`. |
+| `email`, `username`, `phone_original` | string \| null | Exactly one of the three is populated (none for `UNCLASSIFIED`). |
+| `phone_normalized` | string \| null | `+<digits>` when the number carries a country code; otherwise `null` plus a `phone_without_country_code` note. |
+| `password` | string \| null | Every byte after the separator (see *Passwords*). |
+| `classification_status` | string | `VALID`, `VALID_WITH_WARNINGS`, `INVALID`, `NEEDS_REVIEW`, `UNCLASSIFIED`. |
+| `validation_status` | string | Syntactic verdict without the ambiguity dimension: `VALID`, `VALID_WITH_WARNINGS`, `INVALID`, `UNCLASSIFIED`. |
+| `review_required` | boolean | `true` unless `classification_status` is `VALID` or `VALID_WITH_WARNINGS`. |
+| `validation_notes` | array of strings | Sorted, deduplicated vocabulary below. |
+| `duplicate_of` | null | Reserved; duplicates are reported as notes, and nothing is ever merged or rewritten. |
+| `source_file` | string | Path of the file the record came from, as given. |
+| `raw_record` | string | The input line, byte-for-byte (apart from the line terminator and replacement of invalid UTF-8). |
+
+`validation_notes` vocabulary: `missing_identifier`, `missing_password`,
+`empty_password`, `invalid_email`, `invalid_phone`, `invalid_url`,
+`invalid_host`, `invalid_port`, `unresolved_domain`, `ip_host`, `idn_host`,
+`trailing_dot`, `userinfo_present`, `phone_without_country_code`,
+`password_contains_delimiter`, `password_edge_whitespace`,
+`identifier_whitespace_trimmed`, `multiple_identifiers`, `unparsable_structure`,
+`empty_record`, `line_truncated`, `non_utf8_replaced`, `duplicate_label`,
+`duplicate_exact`, `duplicate_same_account`, `identifier_seen_on_other_domain`,
+`domain_seen_with_other_identifier`.
+
+#### Behaviour
+
+- **One identifier per record, or none.** The identifier is the field in the
+  identifier position: an optional URL, then exactly one email / phone /
+  username, then the password. When a strong identifier (email or phone) turns
+  up *inside* what would be the password, the record is kept whole and marked
+  `NEEDS_REVIEW` with `multiple_identifiers` — the engine never picks one
+  account out of several.
+- **Six primary structures.** `URL_EMAIL_PASSWORD`, `EMAIL_PASSWORD`,
+  `URL_PHONE_PASSWORD`, `PHONE_PASSWORD`, `URL_USERNAME_PASSWORD`,
+  `USERNAME_PASSWORD`, plus labelled forms (`URL=… | EMAIL=… | PASS=…`, also
+  with `:`/`;`/`,`), which are parsed by meaning rather than position.
+- **A URL is a URL only when its host can be named.** `example.com` is a URL
+  (`.com` is a public suffix) but `john.doe` is a username, because `.doe` is
+  not. Schemes, `www.`, `//`, IP literals and `localhost` need no such check.
+  An unbracketed `host:port:field` split always prefers the shorter URL, so a
+  port is never confused with a field separator.
+- **Registration is never guessed.** `domain`/`subdomain` come from the
+  vendored Public Suffix List (`data/public_suffix_list.dat`, generated by
+  `tools/build_psl.py`; the header records the upstream commit, date and
+  SHA-256, and `extract` prints `public_suffix: rules=… snapshot=…`). A host
+  that *is* a suffix, an IP literal, and `localhost` have `domain: null` and
+  an `unresolved_domain`/`ip_host` note.
+- **Passwords are opaque and lossless.** The password is every byte after the
+  separator, including spaces at either end, `:`, `;`, `|`, `=`, quotes and
+  backslashes. Nothing is trimmed, lower-cased, decoded or interpreted. When a
+  password had to absorb a delimiter (`EMAIL:pa:ss`), the delimiter is kept,
+  the record is marked `NEEDS_REVIEW` with `password_contains_delimiter`, and
+  `raw_record` disambiguates it. Leading/trailing whitespace in a password is
+  preserved and reported as `password_edge_whitespace`. A password is never
+  used as an identifier, and no password is ever tested against anything.
+- **Nothing is discarded.** Blank lines are counted (`blank=`), bytes that are
+  not UTF-8 are replaced (JSON must be UTF-8) and counted (`non_utf8=`), overlong
+  lines are cut and flagged, records that do not parse are written as
+  `UNCLASSIFIED` with their `raw_record` intact, and a record limit stops the
+  run with an explicit message.
+- **Duplicate analysis has four levels**, all reported as notes on the record
+  that follows the first occurrence: `duplicate_exact` (same line),
+  `duplicate_same_account` (same identifier, different password),
+  `identifier_seen_on_other_domain`, `domain_seen_with_other_identifier`.
+  Records are never merged, and a bounded index (`4,000,000` entries) turns on
+  `dedupe_saturated` rather than growing without limit.
+- **Streaming.** Files are read line by line through a `BufReader`; each record
+  is serialised straight into the staging file. Measured on this machine
+  (release build): 2,000,000 records in 18 s at 6 MiB peak RSS without the
+  duplicate pass, 22.6 s at 91 MiB with it, and 4,000,000 records in 34 s at
+  6 MiB. Peak memory does not grow with the input.
+- **Verified artifact.** After the last record the staging file is fsynced,
+  renamed into place, then read back: the line count must match, the first line
+  must carry all 27 keys in order, and `identifier_type` must be one of the four
+  values. The summary ends with `verified=ok`; anything else is an error.
+- **Secrets are never printed.** The summary is counts only (record types,
+  statuses, notes, files, lines, blank lines, filtered, bytes, verification).
+- **Read-only, and vault-free.** `extract` reads the files you name and nothing
+  else; it never opens, creates or modifies a vault, and it never fetches or
+  authenticates to any URL it finds.
+- **Exit codes.** `0` success; `1` a missing input path or an artifact that
+  cannot be written/verified; `2` invalid option value.
+
 ### `stats` — measured storage accounting
 
 
@@ -1622,6 +1772,7 @@ SUBCOMMANDS:
     control     Pause, resume, or cancel a running job
     dedup       Recompute file/record/normalized duplicate groups
     export      Generate a CSV or XLSX export on demand (never a permanent copy)
+    extract     Extract structured, classified records from raw text into JSON Lines
     help        Print this message or the help of the given subcommand(s)
     import      Scan an explicit list of files into the vault
     index       Rebuild duplicate groups and SQLite query statistics

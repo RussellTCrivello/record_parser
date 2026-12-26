@@ -588,3 +588,72 @@ here.
 failed. `cargo build --release` → 0 warnings. `datavault organize --help` is
 unchanged (no new flags). The two pre-existing release-only timing tests noted
 in the previous addendum are untouched by this pass.
+
+---
+
+## Addendum — 2026-12-26 (third pass): `datavault extract` (structured extraction)
+
+Branch `arena/ad1a88d6-record-parser`. New files: `src/extract.rs`
+(engine + 19 unit tests), `tools/build_psl.py`, `data/public_suffix_list.dat`;
+`src/main.rs` gains `mod extract;` and the `Extract` subcommand;
+`tests/regression_e2e.rs` gains six CLI-level tests.
+
+| Requirement | Class | Evidence |
+|---|---|---|
+| Six primary structures + labelled variations recognised | **Verified Complete** | Unit `six_primary_structures_are_recognised`, `labelled_records_are_parsed_semantically`; e2e `extract_classifies_real_records_end_to_end` asserts the exact `record_type` sequence `URL_EMAIL_PASSWORD, EMAIL_PASSWORD, URL_PHONE_PASSWORD, PHONE_PASSWORD, URL_USERNAME_PASSWORD, USERNAME_PASSWORD, URL_EMAIL_PASSWORD` |
+| Exactly one identifier per record | **Verified Complete** | e2e asserts exactly one of `email`/`phone_original`/`username` is non-null on every record; unit `multiple_identifiers_are_flagged_not_guessed` (`NEEDS_REVIEW`, both values kept) |
+| Full URL decomposition | **Verified Complete** | Unit `url_components_are_separated`, `urls_without_scheme_and_with_ip_hosts`; e2e asserts `domain`/`subdomain`/`port`/`path` per record and that **all ten URL fields are `null`** when the record has no URL |
+| Registrable domain from a maintained PSL, `null` when undeterminable | **Verified Complete** | Unit `domain_extraction_matches_the_specification_examples`, `public_suffix_rules_including_wildcards_and_exceptions` (`*.ck`, `!city.kawasaki.jp`, `co.uk` → `null`), `psl_snapshot_matches_its_provenance` (rule count 10,637 / 326 wildcard / 8 exception, sorted+deduped, A-label only, upstream commit + SHA-256 in the header, `version` == header, 10 spot-checked suffix lengths) |
+| IDN / punycode | **Verified Complete** | Unit `internationalized_hosts_are_punycoded` (`münchen.de` → `hostname` `münchen.de`, `domain` `münchen.de`, `url_normalized` `https://xn--mnchen-3ya.de/login`, `idn_host`), `punycode_matches_rfc3492_vectors` (RFC 3492 vectors) |
+| IPv4/IPv6, nonstandard ports, localhost, invalid port/URL | **Verified Complete** | Unit + CLI: `http://[2001:db8::1]:8080/x` → `hostname 2001:db8::1`, bracketed in `url_normalized`; `http://example.com:99999999/x|bob|pw` → `INVALID`, `invalid_port`, URL preserved; `https:// |a@b.co|pw` → `INVALID`, `invalid_url`, URL preserved; `localhost:3000` → `unresolved_domain` |
+| Passwords opaque and lossless | **Verified Complete** | Unit `passwords_with_embedded_delimiters_survive` (`pa:ss:word`, `pa|ss`, `pa;ss`, `a b c`, `!!!@#$%^&*()`, `"  spaced  "`, `" leading space"`, labelled `" keeps  "`); e2e asserts `p@ss:w0rd` and `pa:ss|word` survive |
+| Standardised 23-key schema (27 emitted, incl. `source_file`/`raw_record`) | **Verified Complete** | `SCHEMA_FIELDS` + `record_json_carries_the_schema_in_order`; `verify_artifact` re-reads the artifact and rejects a missing key or an unknown `identifier_type`; e2e asserts `verified=ok` |
+| Statuses, `review_required`, `validation_notes` | **Verified Complete** | Statuses `VALID`/`VALID_WITH_WARNINGS`/`INVALID`/`NEEDS_REVIEW`/`UNCLASSIFIED` produced and counted in the summary (all five appear across the sample runs); `review_required` asserted per record |
+| Never silently discard | **Verified Complete** | Blank lines counted (`blank=`), non-UTF-8 counted (`non_utf8=`) and replaced (JSON must be UTF-8), overlong lines cut + `line_truncated` + counted (e2e `extract_limits_and_truncation_are_disclosed`), unparsable lines written as `UNCLASSIFIED` with `raw_record`, `--record-limit` prints `stopped at the record limit … the input was not exhausted`, `--valid-only` counts what it drops (`filtered=`) |
+| Four-level duplicate analysis, never merges | **Verified Complete** | Unit `duplicates_are_flagged_without_merging`; e2e `extract_flags_duplicates_without_merging` (4 in → 4 out, `duplicate_exact`/`duplicate_same_account`/`identifier_seen_on_other_domain`, different passwords keep separate records) |
+| Streaming, memory bounded | **Verified Complete** | `VmHWM` sampled every 50 ms during the run: 2,000,000 records 18.0 s / **6 MiB** (`--no-duplicate-scan`), 22.6 s / 91 MiB (with duplicates), 4,000,000 records 34.4 s / **6 MiB**. Output verified each time (`verified=ok`, 2.68 GB artifact at 4M) |
+| Deterministic output | **Verified Complete** | e2e `extract_is_deterministic_and_handles_crlf` (two runs byte-identical; CRLF produces the same fields as LF); 2×2M runs `cmp`-identical at the CLI |
+| Never fetch or authenticate to a URL | **Verified Complete** | `src/extract.rs` contains no network code (no `TcpStream`/`reqwest`/`curl`); grep of the module for `connect`/`http` client APIs returns nothing |
+| Suite state | **Verified Complete** | `cargo test --offline` → **105 passed / 0 failed** (73 unit, 2 migration, 28 regression, 2 report); `cargo build --release` → 0 warnings; strict-lint proxy (`cargo check --all-targets` with `unused_qualifications`, `trivial_casts`, `trivial_numeric_casts`, `single_use_lifetimes`, `elided_lifetimes_in_paths`, `variant_size_differences`, `unused_import_braces`) → nothing in `src/extract.rs` or `tests/regression_e2e.rs` |
+| Docs | **Verified Complete** | `datavault extract --help` and `datavault --help` compared programmatically with the blocks in `COMMAND_REFERENCE.md` (normalised trailing spaces): identical |
+
+Verified commands and results (this checkout):
+
+```text
+$ cargo test --offline
+running 73 tests  ... test result: ok. 73 passed; 0 failed
+running  2 tests  ... test result: ok. 2 passed; 0 failed      (migration)
+running 28 tests  ... test result: ok. 28 passed; 0 failed     (regression_e2e)
+running  2 tests  ... test result: ok. 2 passed; 0 failed      (report)
+
+$ ./target/release/datavault extract /tmp/x/sample.txt --output /tmp/x/out.jsonl
+extract: files=1 lines=9 blank=1 non_utf8=0 records=8 filtered=0 bytes=5397 verified=ok
+public_suffix: rules=10637 snapshot=fb7b2f6c14cfb03225337305b59adbc9a0fadc1e
+types: URL_EMAIL_PASSWORD=2 EMAIL_PASSWORD=1 URL_PHONE_PASSWORD=1 PHONE_PASSWORD=1
+       URL_USERNAME_PASSWORD=1 USERNAME_PASSWORD=1 UNCLASSIFIED=1
+status: VALID=4 VALID_WITH_WARNINGS=1 INVALID=0 NEEDS_REVIEW=2 UNCLASSIFIED=1
+duplicates: records_flagged=1
+notes: duplicate_same_account=1 ip_host=1 missing_identifier=1 missing_password=1
+       multiple_identifiers=1 password_contains_delimiter=2 unparsable_structure=1
+```
+
+Design decisions worth pinning (all covered by tests):
+
+1. **The identifier is positional; ambiguity is flagged, never resolved.**
+   `EMAIL:john_doe:pw` parses as email + password `john_doe:pw` and is marked
+   `NEEDS_REVIEW` with `multiple_identifiers` — both readings are preserved in
+   the artifact (`password` and `raw_record`), and neither is chosen for you.
+2. **A bare host is a URL only when its last label is a public suffix.**
+   Otherwise `john.doe` would become a hostname. Schemes, `www.`, `//`, IP
+   literals and `localhost` bypass the check.
+3. **Leading-URL boundary selection is validated, not assumed.** Candidates are
+   tried longest-first and rejected when the path/query/fragment would contain
+   a field separator or when the URL would swallow a userinfo candidate that a
+   shorter prefix explains (`https://host/:user@example.com:pw`).
+4. **`parse_url` cannot fail.** A malformed URL still yields `url_original`
+   plus `invalid_url`/`invalid_host`/`invalid_port`, so the record is `INVALID`
+   rather than silently re-interpreted as a username.
+5. **Passwords are exact.** The only text the engine removes is the separator
+   run that introduces the *next* labelled field; everything else — leading
+   spaces after the separator included — is part of the value, and edge
+   whitespace is disclosed as `password_edge_whitespace`.

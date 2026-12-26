@@ -1,6 +1,7 @@
 mod archive;
 mod db;
 mod export;
+mod extract;
 mod hw;
 mod ingest;
 mod organize;
@@ -44,6 +45,8 @@ enum Command {
     Export(ExportArgs),
     /// Prepare recognized records as a Frappe "Datavault" import database
     Organize(OrganizeArgs),
+    /// Extract structured, classified records from raw text into JSON Lines
+    Extract(ExtractArgs),
     /// Report measured storage accounting
     Stats(StatsArgs),
     /// Analytics and data-quality report for indexed records
@@ -174,6 +177,24 @@ struct SearchArgs {
     regex: bool,
     #[clap(short = 'j', long, default_value_t = 0, help = "Content-search worker threads; 0 = all cores")]
     threads: usize,
+}
+
+#[derive(Parser, Debug)]
+struct ExtractArgs {
+    #[clap(value_name = "PATH", help = "Files or directories to read (one record per line)")]
+    paths: Vec<String>,
+    #[clap(short, long, value_name = "PATH", help = "Output JSON Lines file; written to a temp file and renamed when complete")]
+    output: String,
+    #[clap(long, default_value_t = 0, value_name = "N", help = "Stop after N records (0 = no limit); stopping early is reported")]
+    record_limit: usize,
+    #[clap(long, help = "Write only records that need no review (VALID / VALID_WITH_WARNINGS); the rest are counted")]
+    valid_only: bool,
+    #[clap(long, help = "Skip duplicate analysis (faster; no duplicate notes)")]
+    no_duplicate_scan: bool,
+    #[clap(long, default_value_t = extract::DEFAULT_MAX_LINE_BYTES, value_name = "N", help = "Maximum bytes read from one line; longer lines are truncated and flagged")]
+    max_line_bytes: usize,
+    #[clap(long, help = "Suppress the summary")]
+    quiet: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -530,6 +551,12 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
     }
 
     let create = matches!(cli.command, Command::Scan(_) | Command::Import(_) | Command::Resume(_));
+    // `extract` reads the given files and never touches the vault, so it runs
+    // before the vault is opened.
+    if let Command::Extract(args) = &cli.command {
+        return run_extract(args);
+    }
+
     let vault = db::Vault::open(&vault_path, create).map_err(|e| {
         eprintln!("error: cannot open vault at {}: {}", vault_path.display(), e);
         1
@@ -702,6 +729,8 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
                 a.format, s.path.display(), s.rows, s.sheets, s.bytes, s.files, s.pruned, s.pruned_bytes);
             Ok(())
         }
+        // Unreachable: `extract` is dispatched before the vault is opened.
+        Command::Extract(a) => run_extract(&a),
         Command::Organize(a) => {
             if a.max_expansions == 0 {
                 eprintln!("error: --max-expansions must be at least 1");
@@ -853,6 +882,34 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             Ok(())
         }
     }
+}
+
+fn run_extract(args: &ExtractArgs) -> std::result::Result<(), i32> {
+    let paths: Vec<PathBuf> = args.paths.iter().map(PathBuf::from).collect();
+    if paths.is_empty() {
+        eprintln!("error: extract needs at least one input path");
+        return Err(2);
+    }
+    if args.max_line_bytes < 16 {
+        eprintln!("error: --max-line-bytes must be at least 16");
+        return Err(2);
+    }
+    let options = extract::ExtractOptions {
+        output: PathBuf::from(&args.output),
+        record_limit: args.record_limit,
+        valid_only: args.valid_only,
+        duplicate_scan: !args.no_duplicate_scan,
+        max_line_bytes: args.max_line_bytes,
+    };
+    let outcome = extract::run_extract(&paths, &options)
+        .map_err(|error| {
+            eprintln!("error: extract failed: {}", error);
+            1
+        })?;
+    if !args.quiet {
+        extract::print_summary(&outcome, &extract::public_suffix_list());
+    }
+    Ok(())
 }
 
 fn main() {
