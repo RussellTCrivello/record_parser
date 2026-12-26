@@ -249,7 +249,9 @@ the run reports `verified=ok`. `python3 tools/verify_extract.py` exercises the
 whole engine (400 checks: the six structures, every delimiter, the URL and
 identifier matrices, noise harmonisation, disposition, the five duplicate
 levels, CRLF/BOM/non-UTF-8/overlong input, schema conformance, determinism and a
-streaming run at scale) and prints a single pass/fail report.
+streaming run at scale) and prints a single pass/fail report. It runs each test
+target separately and names every failing test with its panic line, so one red
+target cannot hide the others.
 
 Real dumps are noisy, so the engine harmonises each line before judging it: row
 numbers (`42. `, `[7] `, `Row 12: `, `123|`), timestamps, log levels, bullets,

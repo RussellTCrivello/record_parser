@@ -1,0 +1,11 @@
+# Checkout policy for files the build embeds.
+#
+# `include_str!` compiles these files into the binary at build time, so their
+# bytes must be identical on every machine: with `core.autocrlf=true` a text
+# checkout would turn LF into CRLF and change the compiled-in public suffix
+# list and parity fixture.  They are data, not source.
+data/public_suffix_list.dat   -text
+tests/fixtures/frappe_parity.tsv -text
+*.dat                         -text
+*.tsv                         -text
+migrations/*.sql              -text

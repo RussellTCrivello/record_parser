@@ -32,6 +32,7 @@ import time
 
 CHECKS = 0
 FAILURES: list[str] = []
+SKIPPED: list[str] = []
 SECTION = ""
 
 
@@ -72,36 +73,94 @@ def check_eq(actual, expected, description: str) -> bool:
     return check(actual == expected, description, f"expected {brief(expected)}, got {brief(actual)}")
 
 
+def skip(description: str, reason: str = "") -> None:
+    """A check that cannot run here: reported, never counted as a pass."""
+    SKIPPED.append(f"{SECTION}: {description}" + (f" -- {reason}" if reason else ""))
+    print(f"  skip {description}" + (f" :: {reason}" if reason else ""))
+
+
 def note(text: str) -> None:
     print(f"       {text}")
+
+
+def resolve_binary(path: str) -> str:
+    """The binary as this OS names it (`datavault.exe` on Windows)."""
+    if os.path.exists(path):
+        return path
+    if os.name == "nt" and os.path.exists(path + ".exe"):
+        return path + ".exe"
+    return path
 
 
 # ------------------------------------------------------------------- shell
 
 
 def run(args: list[str], cwd: str | None = None) -> tuple[int, str, str]:
-    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, errors="replace")
+    """Run a command; a command that cannot start is a failure, not a crash."""
+    try:
+        proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, errors="replace")
+    except OSError as error:
+        return 127, "", f"{args[0]}: {error}"
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def peak_rss_mib(pid: int) -> float:
+    """Peak resident set size of a live process, in MiB; 0.0 when unmeasurable.
+
+    Linux and macOS read a file; Windows asks the kernel through `psapi`, which
+    the Python standard library reaches with `ctypes` -- no dependency, and no
+    need for the process to be ours beyond the pid.
+    """
+    if os.name == "nt":
+        import ctypes
+        import ctypes.wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.wintypes.DWORD),
+                ("PageFaultCount", ctypes.wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000 | 0x0400, False, pid)
+        if not handle:
+            return 0.0
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        try:
+            ok = ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
+            return counters.PeakWorkingSetSize / (1024 * 1024) if ok else 0.0
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+
+    status = f"/proc/{pid}/status"
+    try:
+        with open(status, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return 0.0
+
+
 def run_measured(args: list[str]) -> tuple[int, str, str, float, float]:
-    """Run and report wall time plus peak RSS in MiB (best effort, portable)."""
+    """Run and report wall time plus peak RSS in MiB."""
     peak = 0.0
     start = time.time()
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    status = f"/proc/{proc.pid}/status"
     while proc.poll() is None:
-        try:
-            with open(status, "r", encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    if line.startswith("VmHWM:"):
-                        peak = max(peak, int(line.split()[1]))
-        except OSError:
-            time.sleep(0.02)
+        peak = max(peak, peak_rss_mib(proc.pid))
         time.sleep(0.02)
     out, err = proc.communicate()
-    elapsed = time.time() - start
-    return proc.returncode, out, err, elapsed, peak / 1024.0
+    return proc.returncode, out, err, time.time() - start, peak
 
 
 # ----------------------------------------------------------------- corpora
@@ -256,7 +315,7 @@ RECORD_TYPES = {
 }
 
 
-def section_environment(binary: str) -> None:
+def section_environment(binary: str, built: bool) -> None:
     section("environment")
     note(f"platform   {platform.platform()}")
     note(f"python     {sys.version.split()[0]}")
@@ -270,36 +329,88 @@ def section_environment(binary: str) -> None:
     code, out, _ = run(["git", "-C", ROOT, "status", "--porcelain"])
     changed = len([line for line in out.splitlines() if line.strip()])
     note(f"worktree   {'clean' if changed == 0 else f'{changed} changed files'}")
+    note(f"binary     {os.path.relpath(binary, ROOT)}")
+    # Checkout settings that change the bytes of files the build embeds: the
+    # public suffix list and the parity fixture are compiled in with
+    # `include_str!`, so a CRLF checkout changes behaviour, not just the diff.
+    code, out, _ = run(["git", "-C", ROOT, "config", "--get", "core.autocrlf"])
+    note(f"autocrlf   {out.strip() or '(unset)'}")
+    for name in ("data/public_suffix_list.dat", "tests/fixtures/frappe_parity.tsv"):
+        path = os.path.join(ROOT, *name.split("/"))
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                head = handle.read(65536)
+            line_ending = "CRLF" if b"\r\n" in head else "LF"
+            note(f"{name.split('/')[-1]:24} {line_ending} checkout")
     check(shutil.which("cargo") is not None, "cargo is on PATH")
-    check(os.path.exists(binary), f"release binary exists at {os.path.relpath(binary, ROOT)}")
-
-
+    if not built:
+        # Covers `--skip-build` and a build that failed: either way, something
+        # has to be there to drive the checks.
+        check(os.path.exists(binary), "a binary is available to drive the checks", binary)
 def section_build(binary: str) -> bool:
     section("build")
     code, out, err = run(["cargo", "build", "--release"], cwd=ROOT)
     warnings = [line for line in err.splitlines() if line.startswith("warning:")]
     check(code == 0, "cargo build --release succeeds", err.strip().splitlines()[-1] if err.strip() else "")
+    # A failed build leaves the previous binary (or none) in place: say which.
+    check(os.path.exists(binary), "the release binary was produced", binary)
     check(not warnings, "release build emits no warnings", "; ".join(warnings[:3]))
+    if not os.path.exists(binary):
+        return False
     code, out, err = run([binary, "--version"])
     note(f"binary     {out.strip() or err.strip()}")
     return code == 0
+TEST_TARGETS = [
+    ("unit", ["--bin", "datavault"]),
+    ("migration", ["--test", "migration_e2e"]),
+    ("regression", ["--test", "regression_e2e"]),
+    ("report", ["--test", "report_e2e"]),
+]
+
+
+def failing_tests(output: str) -> list[tuple[str, str]]:
+    """The failing test names and the first lines of why, from Cargo's output."""
+    found: list[tuple[str, list[str]]] = []
+    current: list[str] | None = None
+    for line in output.splitlines():
+        if line.startswith("---- ") and line.rstrip().endswith(" stdout ----"):
+            name = line.strip()[5:].rsplit(" stdout ----", 1)[0]
+            current = []
+            found.append((name, current))
+        elif line.startswith("failures:"):
+            current = None
+        elif current is not None and line.strip():
+            current.append(line.strip())
+    return [(name, " | ".join(lines[:4])) for name, lines in found]
 
 
 def section_tests() -> None:
     section("cargo test")
-    code, out, err = run(["cargo", "test"], cwd=ROOT)
-    results = [line for line in out.splitlines() if line.startswith("test result:")]
-    for line in results:
-        note(line)
-    check(code == 0, "cargo test: all targets pass")
-    check(len(results) == 4, "four test targets ran (unit, migration, regression, report)", f"{len(results)} ran")
-    total = sum(int(re.search(r"(\d+) passed", line).group(1)) for line in results if re.search(r"(\d+) passed", line))
-    failed = sum(int(re.search(r"(\d+) failed", line).group(1)) for line in results if re.search(r"(\d+) failed", line))
-    check(failed == 0, f"0 test failures ({total} passed)")
-    if code != 0 and err.strip():
-        note(err.strip().splitlines()[-1])
-
-
+    total_passed = 0
+    total_failed = 0
+    targets_run = 0
+    for label, args in TEST_TARGETS:
+        code, out, err = run(["cargo", "test"] + args, cwd=ROOT)
+        results = [line for line in out.splitlines() if line.startswith("test result:")]
+        line = results[-1] if results else ""
+        note(f"{label:11} {line or (err.strip().splitlines() or ['no test ran'])[-1]}")
+        passed = int(m.group(1)) if (m := re.search(r"(\d+) passed", line)) else 0
+        failed = int(m.group(1)) if (m := re.search(r"(\d+) failed", line)) else 0
+        total_passed += passed
+        total_failed += failed
+        if line:
+            targets_run += 1
+        if code != 0:
+            # Name the failures: a bare "test failed" is not a report.
+            for name, detail in failing_tests(out)[:12]:
+                fail(f"{label}: {name}", detail)
+            if not failing_tests(out):
+                fail(f"{label}: target failed", (err.strip().splitlines() or [""])[-1])
+        else:
+            ok(f"{label}: {passed} passed")
+    check(targets_run == len(TEST_TARGETS), f"all {len(TEST_TARGETS)} test targets ran",
+          f"{targets_run} reported a result line")
+    check(total_failed == 0, f"0 test failures ({total_passed} passed)", f"{total_failed} failed")
 def section_structures(corpus: Corpus) -> None:
     section("stage 4: the six structures and their delimiter variations")
     cases = [
@@ -791,9 +902,13 @@ def section_stress(corpus: Corpus, lines: int) -> None:
     records = result_records = read_jsonl(corpus.path("stress.jsonl"))
     check_eq(len(records), expected_records, "every record is written, none lost")
     check("verified=ok" in out, "the artifact is verified by reading it back")
-    check(peak < 200, f"peak RSS stays bounded ({peak:.0f} MiB) -- streaming, not buffering")
+    if peak > 0:
+        check(peak < 200, f"peak RSS stays bounded ({peak:.0f} MiB) -- streaming, not buffering")
+    else:
+        skip("peak RSS stays bounded", "this platform did not report a peak working set")
     check(elapsed < 120, f"the run finishes in {elapsed:.1f}s")
-    note(f"{len(result_records):,} records, {elapsed:.1f}s, {peak:.0f} MiB peak RSS, "
+    note(f"{len(result_records):,} records, {elapsed:.1f}s, "
+         f"{f'{peak:.0f} MiB peak RSS' if peak else 'RSS not measurable'}, "
          f"{os.path.getsize(corpus.path('stress.jsonl')) / 1e6:.0f} MB artifact")
     check(all(record["review_required"] is False for record in records[:1000]),
           "the first thousand records need no review")
@@ -808,16 +923,22 @@ def main() -> int:
     parser.add_argument("--keep", action="store_true", help="keep the temporary directory")
     args = parser.parse_args()
 
-    binary = os.path.abspath(args.binary)
+    binary = resolve_binary(os.path.abspath(args.binary))
     started = time.time()
 
     print("datavault extract -- verification battery")
     print("=" * 72)
-    section_environment(binary)
+    built = False
     if not args.skip_build and shutil.which("cargo"):
-        section_build(binary)
+        built = section_build(binary)
+    section_environment(binary, built)
     if not args.skip_tests and shutil.which("cargo"):
         section_tests()
+
+    if not os.path.exists(binary):
+        print()
+        print(f"RESULT: cannot continue without a binary at {binary}")
+        return 1
 
     corpus = Corpus(binary)
     try:
@@ -840,12 +961,13 @@ def main() -> int:
 
     print()
     print("=" * 72)
+    skipped = f", {len(SKIPPED)} skipped" if SKIPPED else ""
     if FAILURES:
-        print(f"RESULT: {CHECKS} checks, {len(FAILURES)} FAILED, {time.time() - started:.0f}s")
+        print(f"RESULT: {CHECKS} checks, {len(FAILURES)} FAILED{skipped}, {time.time() - started:.0f}s")
         for failure in FAILURES:
             print(f"  - {failure}")
         return 1
-    print(f"RESULT: {CHECKS} checks, 0 failed, {time.time() - started:.0f}s")
+    print(f"RESULT: {CHECKS} checks, 0 failed{skipped}, {time.time() - started:.0f}s")
     return 0
 
 

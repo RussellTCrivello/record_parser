@@ -9,3 +9,7 @@
 /.index_probe_*.db
 *.db-wal
 *.db-shm
+
+# Python bytecode from tools/
+__pycache__/
+*.pyc
