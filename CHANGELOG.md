@@ -144,3 +144,23 @@
   passed.
 - Final verification results and performance measurements are recorded in
   `ACCEPTANCE_REPORT.md` (v2.0.0 addendum).
+- `tools/verify_extract.py`: a self-contained verification battery (400 checks)
+  covering the six structures, every delimiter and label form, the URL matrix
+  (scheme-less, IDN, punycode, IPv4, IPv6, ports, paths, queries, fragments,
+  multi-level suffixes, localhost, internal hosts, malformed URLs, userinfo),
+  the identifier matrix (plus-addressing, IDN email, trunk prefixes, `00`
+  international numbers, national numbers, numeric usernames), password
+  boundaries, noise harmonisation, disposition and rejects, the five duplicate
+  levels, CRLF/BOM/non-UTF-8/overlong input, the JSON schema, determinism and a
+  streaming run at scale. `python3 tools/verify_extract.py`.
+- Extraction fixes found by that battery: a URL is never split into a username
+  called `https` (a scheme followed by `//` is always a URL, so
+  `URL EMAIL PASS` on one line parses as a record); a malformed URL that starts
+  with a scheme stays a URL (`INVALID` + `invalid_host`/`invalid_port`) instead
+  of being re-read as a username; `url_normalized` keeps the userinfo, because
+  dropping it would name a different resource; telephone numbers normalise
+  through `(0)` trunk prefixes and the `00` international prefix
+  (`+31 (0)6-1234-5678` and `0031 6 1234 5678` both give `+31612345678`);
+  `duplicate_of` now actually points at the earlier record id; a comment marker
+  inside a password is disclosed (`trailing_comment_suspected`) instead of being
+  trimmed away.

@@ -355,25 +355,6 @@ fn trailing_decoration(text: &str) -> Option<(usize, &'static str)> {
             }
         }
     }
-    // ` #comment` / ` // comment` after a record: a comment is words, not a
-    // credential tail, so it must read as prose.
-    for marker in [" #", " //", " -- "] {
-        if let Some(at) = trimmed.rfind(marker) {
-            let tail = trimmed[at + marker.len()..].trim();
-            // A comment is words: it has to contain letters and stay word-like,
-            // so `pw #2024` (a digit tail) is never mistaken for one.
-            let word_like = tail
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == ' ' || c == '.' || c == ',' || c == '-' || c == '\'' || c == '_');
-            let prose = tail.len() >= 4 && word_like && tail.chars().any(|c| c.is_ascii_alphabetic());
-            if prose && at > 0 {
-                let keep = trimmed[..at].trim_end().len();
-                if keep > 0 {
-                    return Some((keep, "trailing_comment_removed"));
-                }
-            }
-        }
-    }
     None
 }
 
@@ -543,8 +524,6 @@ mod tests {
             ("user@example.com:pw |", "user@example.com:pw"),
             ("user@example.com:pw,,", "user@example.com:pw"),
             ("user@example.com:pw [12]", "user@example.com:pw"),
-            ("user@example.com:pw # imported 2026", "user@example.com:pw"),
-            ("user@example.com:pw // comment", "user@example.com:pw"),
         ] {
             assert!(texts(line).contains(&expected), "{line:?} must offer {expected:?}: {:?}", texts(line));
         }

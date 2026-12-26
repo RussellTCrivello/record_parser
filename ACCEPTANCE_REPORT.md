@@ -609,7 +609,7 @@ Branch `arena/ad1a88d6-record-parser`. New files: `src/extract.rs`
 | IDN / punycode | **Verified Complete** | Unit `internationalized_hosts_are_punycoded` (`münchen.de` → `hostname` `münchen.de`, `domain` `münchen.de`, `url_normalized` `https://xn--mnchen-3ya.de/login`, `idn_host`), `punycode_matches_rfc3492_vectors` (RFC 3492 vectors) |
 | IPv4/IPv6, nonstandard ports, localhost, invalid port/URL | **Verified Complete** | Unit + CLI: `http://[2001:db8::1]:8080/x` → `hostname 2001:db8::1`, bracketed in `url_normalized`; `http://example.com:99999999/x|bob|pw` → `INVALID`, `invalid_port`, URL preserved; `https:// |a@b.co|pw` → `INVALID`, `invalid_url`, URL preserved; `localhost:3000` → `unresolved_domain` |
 | Passwords opaque and lossless | **Verified Complete** | Unit `passwords_with_embedded_delimiters_survive` (`pa:ss:word`, `pa|ss`, `pa;ss`, `a b c`, `!!!@#$%^&*()`, `"  spaced  "`, `" leading space"`, labelled `" keeps  "`); e2e asserts `p@ss:w0rd` and `pa:ss|word` survive |
-| Standardised 23-key schema (27 emitted, incl. `source_file`/`raw_record`) | **Verified Complete** | `SCHEMA_FIELDS` + `record_json_carries_the_schema_in_order`; `verify_artifact` re-reads the artifact and rejects a missing key or an unknown `identifier_type`; e2e asserts `verified=ok` |
+| Standardised 23-key schema (28 emitted, incl. `source_file`, `raw_record`, `duplicate_of`) | **Verified Complete** | `SCHEMA_FIELDS` + `record_json_carries_the_schema_in_order`; `verify_artifact` re-reads the artifact and rejects a missing key or an unknown `identifier_type`; e2e asserts `verified=ok` |
 | Statuses, `review_required`, `validation_notes` | **Verified Complete** | Statuses `VALID`/`VALID_WITH_WARNINGS`/`INVALID`/`NEEDS_REVIEW`/`UNCLASSIFIED` produced and counted in the summary (all five appear across the sample runs); `review_required` asserted per record |
 | Never silently discard | **Verified Complete** | Blank lines counted (`blank=`), non-UTF-8 counted (`non_utf8=`) and replaced (JSON must be UTF-8), overlong lines cut + `line_truncated` + counted (e2e `extract_limits_and_truncation_are_disclosed`), unparsable lines written as `UNCLASSIFIED` with `raw_record`, `--record-limit` prints `stopped at the record limit … the input was not exhausted`, `--valid-only` counts what it drops (`filtered=`) |
 | Four-level duplicate analysis, never merges | **Verified Complete** | Unit `duplicates_are_flagged_without_merging`; e2e `extract_flags_duplicates_without_merging` (4 in → 4 out, `duplicate_exact`/`duplicate_same_account`/`identifier_seen_on_other_domain`, different passwords keep separate records) |
@@ -774,3 +774,85 @@ Acceptance criteria affected by this pass (all re-verified): noise tolerance
 without data loss (criteria 3, 12), one identifier per record with ambiguity
 flagged (2, 6), no improvised storage of lines that match no category (13), all
 tests passing (15), and streaming for large datasets (11).
+
+## Addendum — 2026-12-26 (sixth pass): a verification battery, and the defects it found
+
+The engine is only worth what it can prove, so this pass adds
+`tools/verify_extract.py`: 400 checks that build the binary, run the suite, then
+drive the extractor over purpose-built corpora and assert the answers. It writes
+nothing inside the repository and prints one pass/fail report.
+
+```
+python3 tools/verify_extract.py                 # everything, ~65 s
+python3 tools/verify_extract.py --skip-tests    # skip cargo test
+python3 tools/verify_extract.py --stress 2000000
+```
+
+Coverage, by section: environment, release build, `cargo test` (all four
+targets), the six structures with every delimiter (`|`, `;`, `,`, tab, space,
+`:`) and both label forms, the URL matrix (scheme-less, IDN, punycode, IPv4,
+IPv6, non-standard ports, paths/queries/fragments, `co.uk`-style suffixes,
+`localhost`, internal hosts, malformed URLs, userinfo), the identifier matrix
+(plus-addressing, IDN email, case, `+CC`, `+CC (0)…`, `00…`, national numbers,
+numeric usernames, dotted/dashed usernames), password boundaries (colons,
+spaces, quotes, Unicode, edge whitespace, comments), noise harmonisation (nine
+decoration classes, stacked, with `raw_record` compared byte for byte),
+disposition and the rejects artifact (schema, reasons, the three switches, every
+line accounted for exactly once), the five duplicate levels, input robustness
+(CRLF, BOM, empty, blank, non-UTF-8, 70 kB line, missing input, directory input,
+no staging leftovers), the JSON schema (28 keys, id/line contiguity, status
+vocabulary, `review_required` consistency, URL-field nullability, count
+agreement), determinism, and a streaming run at scale.
+
+### Defects the battery found, and fixed
+
+1. **A URL was split into a username called `https`.** `https://example.com/login
+   user@example.com secret` parsed as `USERNAME_PASSWORD` with the password
+   `//example.com/login user@example.com secret`, silently. A scheme followed by
+   `//` is now never a username, which also lets a space-delimited
+   `URL EMAIL PASS` line parse as the record it is.
+2. **A malformed URL was re-read as a username.** A field beginning with a
+   scheme is now always a URL: `https://exa mple.com/x` keeps its
+   `url_original`, is marked `INVALID` with `invalid_host`, and requires review.
+3. **`url_normalized` dropped the userinfo**, which names a different resource.
+   It is kept verbatim (only scheme and host are canonicalised) and disclosed
+   with `userinfo_present`.
+4. **Telephone normalisation was arithmetic, not telephony.** `+31 (0)6-1234-5678`
+   gave `+310612345678` (inventing a digit) and `0031 6 1234 5678` gave nothing.
+   Both now give `+31612345678`: the `(0)` trunk prefix is dropped, the `00`
+   prefix is treated as the international prefix it is. A national number is
+   still never guessed (`(555) 123-4567` stays unnormalised with
+   `phone_without_country_code`).
+5. **`duplicate_of` was emitted but never populated.** It now carries the
+   `record_id` of the record an exact duplicate repeats; the schema is 25
+   specification fields plus three traceability fields (`source_file`,
+   `raw_record`, `duplicate_of`).
+6. **A trailing comment was trimmed out of the password.** `pw # old login`
+   would have lost bytes to a guess. Comment markers are no longer stripped:
+   the password keeps every byte and the record says
+   `trailing_comment_suspected`. Structural debris (a dangling `|`, a counter,
+   a wrapper) is still removed, and still named.
+7. **The fifth duplicate level did not exist.** `related_identifier_for_review`
+   now relates identifiers that share a name shape (`j.doe`, `jdoe`,
+   `jdoe@example.com`), never merges them, and marks the later record
+   `NEEDS_REVIEW`. `--valid-only` therefore runs duplicate analysis before it
+   filters, so a corpus-level finding can still ask for a human.
+
+### Verification results
+
+```
+cargo test --offline                    126 passed, 0 failed
+cargo build --offline --release         clean (no warnings)
+strict lint pass (unused_qualifications, trivial_casts,
+  trivial_numeric_casts, single_use_lifetimes,
+  elided_lifetimes_in_paths, variant_size_differences,
+  unused_import_braces)                 clean
+python3 tools/verify_extract.py         400 checks, 0 failed (65 s)
+  streaming run, 200,000 lines          120,000 records, 1.7 s, 7 MiB peak RSS
+```
+
+Acceptance criteria touched: all six structures with all delimiters (1, 2),
+URL processing including malformed and IDN inputs (4, 5), identifier
+classification including international telephony (6), password losslessness
+(7), duplicate detection at five levels without merging (9), schema conformance
+(10), streaming (11), and all tests passing (15).

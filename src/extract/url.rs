@@ -56,6 +56,7 @@ pub fn parse_url(raw: &str, psl: &Psl) -> UrlParts {
     let mut is_ip = false;
     let mut idn = false;
     let mut userinfo = false;
+    let mut userinfo_text: Option<&str> = None;
     let mut normalized = String::new();
     let mut structured = false;
 
@@ -106,6 +107,10 @@ pub fn parse_url(raw: &str, psl: &Psl) -> UrlParts {
                 let host_port = match authority.rfind('@') {
                     Some(at) => {
                         userinfo = true;
+                        // The userinfo is part of the URL's authority and is
+                        // kept in `url_normalized` verbatim: dropping it would
+                        // silently change which resource the URL names.
+                        userinfo_text = Some(&authority[..at]);
                         notes.push("userinfo_present");
                         &authority[at + 1..]
                     }
@@ -180,6 +185,10 @@ pub fn parse_url(raw: &str, psl: &Psl) -> UrlParts {
                 normalized.push_str("://");
             } else if raw.starts_with("//") {
                 normalized.push_str("//");
+            }
+            if let Some(info) = userinfo_text {
+                normalized.push_str(info);
+                normalized.push('@');
             }
             match host_ascii.as_deref() {
                 Some(ascii) if ascii.contains(':') => {

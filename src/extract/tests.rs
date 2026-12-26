@@ -90,7 +90,11 @@ fn url_components_are_separated() {
         assert_eq!(parts.query.as_deref(), Some("x=1&y=2"));
         assert_eq!(parts.fragment.as_deref(), Some("frag"));
         assert!(parts.userinfo);
-        assert_eq!(parts.normalized, "https://login.example.co.uk:8443/a/b?x=1&y=2#frag");
+        // The userinfo is part of the authority: `url_normalized` keeps it
+        // verbatim (only scheme and host are canonicalised), and the record
+        // says so with `userinfo_present`.
+        assert_eq!(parts.normalized, "https://User@login.example.co.uk:8443/a/b?x=1&y=2#frag");
+        assert_eq!(parts.hostname.as_deref(), Some("login.example.co.uk"));
         assert_eq!(parts.original, "https://User@Login.Example.CO.UK:8443/a/b?x=1&y=2#frag");
 }
 
@@ -353,7 +357,7 @@ fn json_escaping_is_lossless() {
 fn record_json_carries_the_schema_in_order() {
         let psl = psl();
         let record = parse_record("https://example.com:8443/l?q=1#f:user@example.com:pw", &psl);
-        let json = record_json(7, 42, "corpus/a.txt", "raw line", &record);
+        let json = record_json(7, 42, "corpus/a.txt", "raw line", &record, None);
         assert!(json.starts_with("{\"record_id\":7,\"record_type\":\"URL_EMAIL_PASSWORD\""));
         assert!(json.contains("\"source_line\":42"));
         assert!(json.contains("\"port\":8443"));
@@ -516,4 +520,123 @@ assert_eq!(numeric.record_type, "USERNAME_PASSWORD");
 assert!(!parse_record("123:pw", &psl).is_storable());
 // Seven digits and up are a telephone number, not a username.
 assert_eq!(parse_record("00441234567:pw", &psl).identifier_type(), "PHONE");
+}
+
+// ------------------------------------------- stage 4/5: URLs and identifiers
+
+#[test]
+fn a_scheme_is_never_a_username() {
+    let psl = psl();
+    // Without a delimiter before the identifier, this is a space-separated
+    // record, not `https` with the password `//example.com/login …`.
+    let spaced = parse_record("https://example.com/login user@example.com secret", &psl);
+    assert_eq!(spaced.record_type, "URL_EMAIL_PASSWORD");
+    assert_eq!(spaced.source_format, "delimiter_space");
+    assert_eq!(spaced.url.as_ref().unwrap().hostname.as_deref(), Some("example.com"));
+    assert_eq!(spaced.identifier_type(), "EMAIL");
+    assert_eq!(spaced.identifier.as_ref().unwrap().1, "user@example.com");
+    assert_eq!(spaced.password.as_deref(), Some("secret"));
+
+    // Even when the colon is the only delimiter, `https` is not a user.
+    let colon = parse_record("https:// user@example.com secret", &psl);
+    assert_ne!(colon.identifier_type(), "USERNAME", "a scheme is never a username");
+    assert_ne!(colon.identifier.as_ref().map(|(_, value)| value.as_str()), Some("https"));
+}
+
+#[test]
+fn malformed_urls_stay_urls() {
+    let psl = psl();
+    // A space in the host is malformed, but it is still a URL: it is kept,
+    // flagged and marked invalid rather than re-read as a username.
+    let record = parse_record("https://exa mple.com/x|user@example.com|pw", &psl);
+    assert_eq!(record.record_type, "URL_EMAIL_PASSWORD");
+    assert_eq!(record.url.as_ref().unwrap().original, "https://exa mple.com/x");
+    assert!(record.notes.contains(&"invalid_host"), "{:?}", record.notes);
+    assert_eq!(record.validation_status, "INVALID");
+    assert!(record.review_required());
+    assert_eq!(record.password.as_deref(), Some("pw"));
+
+    // An impossible port is the same story: judged, flagged, kept exact.
+    let port = parse_record("https://example.com:99999999/x|jdoe|pw", &psl);
+    assert!(port.notes.contains(&"invalid_port"));
+    assert_eq!(port.url.as_ref().unwrap().original, "https://example.com:99999999/x");
+}
+
+#[test]
+fn userinfo_survives_normalisation() {
+    let psl = psl();
+    let record = parse_record("https://user:pa%40ss@example.com/x|user@example.com|pw", &psl);
+    let url = record.url.as_ref().unwrap();
+    assert!(record.notes.contains(&"userinfo_present"));
+    // The authority is part of the URL: dropping the userinfo would name a
+    // different resource, so it is kept verbatim and only the host is
+    // canonicalised.
+    assert_eq!(url.normalized, "https://user:pa%40ss@example.com/x");
+    assert_eq!(url.hostname.as_deref(), Some("example.com"));
+
+}
+
+#[test]
+fn phones_normalise_only_with_a_country_context() {
+    let psl = psl();
+    for (line, expected) in [
+        ("+31 6 1234 5678:pw", Some("+31612345678")),
+        ("+31 (0)6-1234-5678:pw", Some("+31612345678")),
+        ("0031 6 1234 5678:pw", Some("+31612345678")),
+        ("+44 (0)20 7946 0958:pw", Some("+442079460958")),
+        ("(020) 7946 0958:pw", None),
+        ("020 7946 0958:pw", None),
+    ] {
+        let record = parse_record(line, &psl);
+        assert_eq!(
+            record.phone_normalized.as_deref(),
+            expected,
+            "{line} -> {:?} (notes {:?})",
+            record.phone_normalized,
+            record.notes
+        );
+        // The original is untouched, always.
+        assert_eq!(
+            record.identifier.as_ref().map(|(_, value)| value.as_str()),
+            Some(line.rsplit_once(':').unwrap().0),
+            "the original number is kept exactly"
+        );
+        if expected.is_none() {
+            assert!(record.notes.contains(&"phone_without_country_code"));
+        } else {
+            assert!(!record.notes.contains(&"phone_without_country_code"));
+        }
+    }
+}
+
+#[test]
+fn related_identifiers_are_flagged_for_review_never_merged() {
+    let psl = psl();
+    let mut index = DuplicateIndex::default();
+    let first = parse_record("jdoe:pw1", &psl);
+    assert!(index.record(1, "jdoe:pw1", &first, "f").notes.is_empty());
+
+    // Same account, different password: level 2 only.
+    let same = parse_record("jdoe:pw2", &psl);
+    let findings = index.record(2, "jdoe:pw2", &same, "f");
+    assert!(findings.notes.contains(&"duplicate_same_account"));
+    assert!(!findings.notes.contains(&"related_identifier_for_review"));
+
+    // Same name, different spelling: level 5.
+    for line in ["j.doe:pw3", "jdoe@example.com:pw4", "J_Doe:pw5"] {
+        let record = parse_record(line, &psl);
+        let findings = index.record(3, line, &record, "f");
+        assert!(
+            findings.notes.contains(&"related_identifier_for_review"),
+            "{line} is the same name shape: {:?}",
+            findings.notes
+        );
+    }
+
+    // A telephone number has no name shape, and two usernames that are not
+    // related must stay unrelated.
+    let phone = parse_record("+31612345678:pw6", &psl);
+    assert!(index.record(6, "p", &phone, "f").notes.is_empty());
+    let other = parse_record("mrossi:pw7", &psl);
+    assert!(index.record(7, "mrossi:pw7", &other, "f").notes.is_empty());
 }

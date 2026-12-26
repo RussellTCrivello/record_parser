@@ -18,7 +18,7 @@
 //! | 8 | registrable domain / hostname separation | `psl.rs`, `url.rs` |
 //! | 9 | field-level validation | `layout.rs` |
 //! | 10 | normalization of eligible fields only | `url.rs`, `tokens.rs` |
-//! | 11 | duplicate analysis (four levels, never merges) | `emit.rs` |
+//! | 11 | duplicate analysis (five levels, never merges) | `emit.rs` |
 //! | 12 | classification and review assignment | `layout.rs` |
 //! | 13 | structured output generation | `emit.rs` |
 //! | 14 | integrity verification (read-back) | `emit.rs` |
@@ -146,7 +146,7 @@ pub struct ExtractOptions {
     pub record_limit: usize,
     /// Keep only records that need no review.
     pub valid_only: bool,
-    /// Run the four-level duplicate analysis.
+    /// Run the five-level duplicate analysis.
     pub duplicate_scan: bool,
     /// Where lines that are not records are written, with their reason.  The
     /// main artifact holds only records; this file is how everything else stays
@@ -241,6 +241,9 @@ pub fn run_extract(paths: &[PathBuf], options: &ExtractOptions) -> Result<Outcom
 
     let mut outcome = Outcome::default();
     let mut index = if options.duplicate_scan { Some(DuplicateIndex::default()) } else { None };
+    // Identity for the duplicate index: every record that reaches a verdict,
+    // whether or not it survives `--valid-only`.
+    let mut sequence: u64 = 0;
     let mut writer = JsonlWriter::create(&options.output)?;
     // Lines that are not records go to their own artifact: preserved, counted,
     // and out of the way of the records that are.
@@ -315,6 +318,30 @@ pub fn run_extract(paths: &[PathBuf], options: &ExtractOptions) -> Result<Outcom
                     continue;
                 }
             }
+            // Duplicate analysis runs on every record that carries a verdict,
+            // including the ones `--valid-only` will filter out: a record that
+            // is dropped still tells the corpus what it contained.
+            sequence += 1;
+            let mut duplicated = false;
+            let mut duplicate_of: Option<u64> = None;
+            if let Some(ref mut index) = index {
+                let findings = index.record(sequence, line, &record, &display);
+                duplicate_of = findings.exact_of;
+                if !findings.notes.is_empty() {
+                    duplicated = true;
+                    record.notes.extend(findings.notes);
+                    record.notes.sort_unstable();
+                    record.notes.dedup();
+                    // A record that shares its name shape with a different
+                    // account may need a human; everything else the duplicate
+                    // scan reports is advisory only.
+                    if record.notes.contains(&"related_identifier_for_review")
+                        && record.classification_status == "VALID"
+                    {
+                        record.classification_status = "NEEDS_REVIEW";
+                    }
+                }
+            }
             // `--valid-only` keeps the records that need no human review:
             // syntactic validity is not the same as "nothing to look at".
             if options.valid_only && record.review_required() {
@@ -322,17 +349,11 @@ pub fn run_extract(paths: &[PathBuf], options: &ExtractOptions) -> Result<Outcom
                 continue;
             }
             outcome.records += 1;
-            let record_id = outcome.records as u64;
-            if let Some(ref mut index) = index {
-                let findings = index.record(record_id, line, &record, &display);
-                if !findings.notes.is_empty() {
-                    outcome.duplicates += 1;
-                    record.notes.extend(findings.notes);
-                    record.notes.sort_unstable();
-                    record.notes.dedup();
-                }
+            if duplicated {
+                outcome.duplicates += 1;
             }
-            let json = record_json(record_id, line_number, &display, line, &record);
+            let record_id = outcome.records as u64;
+            let json = record_json(record_id, line_number, &display, line, &record, duplicate_of);
             writer.write_line(&json)?;
             *outcome.by_type.entry(record.record_type).or_insert(0) += 1;
             *outcome.by_status.entry(record.classification_status).or_insert(0) += 1;

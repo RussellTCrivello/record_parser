@@ -245,7 +245,11 @@ Suffix List snapshot and stays `null` when it cannot be determined, so nothing
 is ever inferred. Passwords are opaque and lossless: every byte after the
 separator is preserved, including spaces and any `:`, `;`, `|` or `=` inside
 it, and a delimiter a password had to absorb is disclosed with a note. Records are never merged and the artifact is verified by reading it back before
-the run reports `verified=ok`.
+the run reports `verified=ok`. `python3 tools/verify_extract.py` exercises the
+whole engine (400 checks: the six structures, every delimiter, the URL and
+identifier matrices, noise harmonisation, disposition, the five duplicate
+levels, CRLF/BOM/non-UTF-8/overlong input, schema conformance, determinism and a
+streaming run at scale) and prints a single pass/fail report.
 
 Real dumps are noisy, so the engine harmonises each line before judging it: row
 numbers (`42. `, `[7] `, `Row 12: `, `123|`), timestamps, log levels, bullets,

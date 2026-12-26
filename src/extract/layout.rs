@@ -9,8 +9,8 @@
 use super::psl::Psl;
 use super::sanitize;
 use super::tokens::{
-    classify_phone, classify_token, is_email, looks_like_prose, password_evidence, username_evidence,
-    TokenKind,
+    classify_phone, classify_token, is_email, is_url_scheme, looks_like_prose, normalise_phone,
+    password_evidence, username_evidence, TokenKind,
 };
 use super::url::{looks_like_url, parse_url, UrlParts};
 
@@ -217,6 +217,23 @@ fn split_on(text: &str, delimiter: &str) -> Vec<String> {
     text.split(delimiter).map(|part| part.to_string()).collect()
 }
 
+/// Whether the password contains a spaced comment marker (` # note`,
+/// ` // note`, ` -- note`) that looks like prose rather than a value.
+fn password_holds_comment(password: &str) -> bool {
+    for marker in [" #", " //", " -- "] {
+        if let Some(at) = password.rfind(marker) {
+            let tail = password[at + marker.len()..].trim();
+            let word_like = tail.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, ' ' | '.' | ',' | '-' | '\'' | '_')
+            });
+            if tail.len() >= 4 && word_like && tail.chars().any(|c| c.is_ascii_alphabetic()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether the password contains a structural separator that is spaced like a
 /// field boundary (` | `, `, `, ` ;`).
 fn password_holds_separator(password: &str) -> bool {
@@ -278,6 +295,15 @@ fn assemble(
         return None;
     }
     let rest: Vec<&String> = parts[index + 1..].iter().collect();
+    // `https://example.com/login user@example.com secret` is not a user called
+    // `https`: a scheme followed by `//` is always a URL, whatever delimiter
+    // produced the split.
+    if matches!(kind, TokenKind::Username)
+        && is_url_scheme(identifier_text)
+        && rest.first().map(|part| part.starts_with("//")).unwrap_or(false)
+    {
+        return None;
+    }
     if rest.is_empty() {
         // Identifier present, password missing: never invent one.
         return Some(finish(
@@ -338,12 +364,23 @@ fn assemble(
 }
 
 fn try_url(text: &str, psl: &Psl, notes: &mut Vec<&'static str>) -> Option<UrlParts> {
-    if !looks_like_url(text, psl) {
+    if !looks_like_url(text, psl) && !starts_with_scheme(text) {
+        // A URL that is malformed (a space in the host, an unclosed bracket)
+        // is still a URL to every reader: keep it, flag it, never reinterpret
+        // it as a username.
         return None;
     }
     let parsed = parse_url(text, psl);
     notes.extend(parsed.notes.iter().copied());
     Some(parsed)
+}
+
+/// Whether the text begins with a known `scheme://`.
+fn starts_with_scheme(text: &str) -> bool {
+    match text.split_once("://") {
+        Some((scheme, _)) => is_url_scheme(scheme),
+        None => false,
+    }
 }
 
 /// Build the final record: statuses, record type, phone normalisation.
@@ -358,13 +395,14 @@ fn finish(
     if let Some((kind, ref value)) = identifier {
         match kind {
             TokenKind::Email if !is_email(value) => notes.push("invalid_email"),
-            TokenKind::Phone => match classify_phone(value) {
-                Some(true) => {
-                    let digits: String = value.chars().filter(|c| c.is_ascii_digit()).collect();
-                    phone_normalized = Some(format!("+{}", digits));
-                }
-                Some(false) => notes.push("phone_without_country_code"),
-                None => notes.push("invalid_phone"),
+            TokenKind::Phone => match normalise_phone(value) {
+                Some(normalised) => phone_normalized = Some(normalised),
+                None => match classify_phone(value) {
+                    // International, but not a length E.164 allows.
+                    Some(true) => notes.push("invalid_phone"),
+                    Some(false) => notes.push("phone_without_country_code"),
+                    None => notes.push("invalid_phone"),
+                },
             },
             TokenKind::Username => {}
             _ => {}
@@ -383,6 +421,11 @@ fn finish(
             // there.  The bytes stay; the record asks for a human.
             if password_holds_separator(password) {
                 notes.push("password_contains_delimiter");
+            }
+            // `pw # old login` reads as a comment, but the bytes are the
+            // password: nothing is removed here, the record says what it saw.
+            if password_holds_comment(password) {
+                notes.push("trailing_comment_suspected");
             }
         }
     }
@@ -438,6 +481,7 @@ fn finish(
                 | "identifier_whitespace_trimmed"
                 | "password_edge_whitespace"
                 | "weak_identifier_evidence"
+                | "trailing_comment_suspected"
                 | "duplicate_label"
         )
     }) {

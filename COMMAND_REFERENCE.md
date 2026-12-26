@@ -5,13 +5,14 @@
 `password_contains_delimiter`, `password_edge_whitespace`,
 `identifier_whitespace_trimmed`, `weak_identifier_evidence`,
 `multiple_identifiers`, `prose_password`, `unparsable_structure`,
-`empty_record`, `line_truncated`, `non_utf8_replaced`, `duplicate_label`,
-`duplicate_exact`, `duplicate_same_account`, `identifier_seen_on_other_domain`,
-`domain_seen_with_other_identifier`, and the harmonisation notes
+`empty_record`, `line_truncated`, `non_utf8_replaced`, `duplicate_label`, `duplicate_exact`, `duplicate_same_account`,
+`identifier_seen_on_other_domain`, `domain_seen_with_other_identifier`,
+`related_identifier_for_review`, `trailing_comment_suspected`, and the harmonisation notes
 `leading_line_number_removed`, `leading_timestamp_removed`,
 `leading_log_level_removed`, `leading_marker_removed`, `wrapper_removed`,
 `trailing_separator_removed`, `trailing_counter_removed`,
-`trailing_comment_removed`, `trailing_whitespace_removed`.
+`trailing_whitespace_removed`. A comment marker inside a password is *never*
+removed: the record carries `trailing_comment_suspected` and the bytes stay.
 
 # datavault — Complete Command Reference
 
@@ -919,13 +920,13 @@ datavault extract ./corpus --output ./records.jsonl --valid-only
 datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record-limit 10000
 ```
 
-#### The record schema (27 keys, in this order)
+#### The record schema (28 keys, in this order)
 
 | Key | Type | Meaning |
 |---|---|---|
 | `record_id` | integer | 1-based, contiguous, in output order. |
 | `record_type` | string | `URL_EMAIL_PASSWORD`, `EMAIL_PASSWORD`, `URL_PHONE_PASSWORD`, `PHONE_PASSWORD`, `URL_USERNAME_PASSWORD`, `USERNAME_PASSWORD`, or `UNCLASSIFIED`. |
-| `source_format` | string | `delimiter_pipe`, `delimiter_semicolon`, `delimiter_comma`, `delimiter_space`, `delimiter_colon`, `labelled`, `single_field`, `unparsable`, or `empty`. A record only reaches the artifact with one of the first six; the last three describe lines that are counted and rejected (or written with `--keep-unclassified`). |
+| `source_format` | string | `delimiter_pipe`, `delimiter_semicolon`, `delimiter_comma`, `delimiter_tab`, `delimiter_space`, `delimiter_colon`, `labelled`, `single_field`, `unparsable`, or `empty`. A record only reaches the artifact with one of the first six; the last three describe lines that are counted and rejected (or written with `--keep-unclassified`). |
 | `source_line` | integer | 1-based line number in `source_file`. |
 | `url_original` | string \| null | The URL exactly as it appeared in the record. Never rewritten. |
 | `url_normalized` | string \| null | Lower-cased scheme/host, host in A-labels, IPv6 hosts bracketed. No scheme invention, no default-port stripping, no trailing-slash insertion. |
@@ -1009,8 +1010,9 @@ datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record
   `validation_notes` (`leading_line_number_removed`, `leading_timestamp_removed`,
   `leading_log_level_removed`, `leading_marker_removed`, `wrapper_removed`,
   `trailing_separator_removed`, `trailing_counter_removed`,
-  `trailing_comment_removed`, `trailing_whitespace_removed`) while `raw_record`
-  always keeps the original bytes.
+  `trailing_whitespace_removed`) while `raw_record` always keeps the original
+  bytes. A *comment* after a password (`pw # old login`) is not removed: the
+  password keeps its bytes and the record says `trailing_comment_suspected`.
 - **Only records are records.** A line becomes a record only when it really is
   one of the six structures: exactly one primary identifier *and* a password.
   Everything else — prose, log lines, headers, comments, a lone URL, a bare
@@ -1033,12 +1035,16 @@ datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record
   lines are cut and flagged, and a record limit stops the run with an explicit
   message. Text that survives harmonisation is preserved in `raw_record`; text
   that is not a record survives in the rejects artifact.
-- **Duplicate analysis has four levels**, all reported as notes on the record
-  that follows the first occurrence: `duplicate_exact` (same line),
-  `duplicate_same_account` (same identifier, different password),
-  `identifier_seen_on_other_domain`, `domain_seen_with_other_identifier`.
-  Records are never merged, and a bounded index (`4,000,000` entries) turns on
-  `dedupe_saturated` rather than growing without limit.
+- **Duplicate analysis has five levels**, all reported as notes on the record
+  that follows the first occurrence: `duplicate_exact` (same line, plus
+  `duplicate_of` pointing at the earlier `record_id`), `duplicate_same_account`
+  (same identifier, different password), `identifier_seen_on_other_domain`,
+  `domain_seen_with_other_identifier`, and `related_identifier_for_review`
+  (`j.doe`, `jdoe` and `jdoe@example.com` share one name shape, so a reviewer
+  sees them together; that finding alone raises the record to `NEEDS_REVIEW`).
+  Records are never merged, passwords are never used as identity, and a bounded
+  index (`4,000,000` entries) turns on `dedupe_saturated` rather than growing
+  without limit.
 - **Fifteen stages, each independently testable.** Input acquisition, record
   boundary, noise harmonisation, format identification, URL identification,
   identifier classification, password boundary detection, hostname/domain
@@ -1053,7 +1059,7 @@ datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record
   6 MiB. Peak memory does not grow with the input.
 - **Verified artifact.** After the last record the staging file is fsynced,
   renamed into place, then read back: the line count must match, the first line
-  must carry all 27 keys in order, and `identifier_type` must be one of the four
+  must carry all 28 keys in order, and `identifier_type` must be one of the four
   values. The summary ends with `verified=ok`; anything else is an error.
 - **Secrets are never printed.** The summary is counts only (record types,
   statuses, notes, files, lines, blank lines, filtered, bytes, verification).

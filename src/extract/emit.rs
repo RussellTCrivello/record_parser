@@ -52,6 +52,7 @@ pub fn record_json(
     source_file: &str,
     raw: &str,
     record: &ParsedRecord,
+    duplicate_of: Option<u64>,
 ) -> String {
     let mut out = String::with_capacity(1024);
     out.push_str("{\"record_id\":");
@@ -101,7 +102,13 @@ pub fn record_json(
         json_escape(&mut out, note);
     }
     out.push(']');
-    push_str_field(&mut out, "duplicate_of", None);
+    match duplicate_of {
+        Some(previous) => {
+            out.push_str(",\"duplicate_of\":");
+            out.push_str(&previous.to_string());
+        }
+        None => push_str_field(&mut out, "duplicate_of", None),
+    }
     push_str_field(&mut out, "source_file", Some(source_file));
     push_str_field(&mut out, "raw_record", Some(raw));
     out.push('}');
@@ -157,6 +164,10 @@ pub struct DuplicateIndex {
     accounts: HashMap<u64, u64>,
     identifier_domains: HashMap<u64, u64>,
     domain_identifiers: HashMap<u64, u64>,
+    /// Level 5: the account key each *name shape* was first seen under, so
+    /// `j.doe`, `jdoe` and `jdoe@example.com` surface together without ever
+    /// being merged.
+    related: HashMap<u64, (u64, u64)>,
     pub saturated: bool,
 }
 
@@ -165,6 +176,27 @@ pub struct DuplicateIndex {
 pub struct DuplicateFindings {
     pub notes: Vec<&'static str>,
     pub exact_of: Option<u64>,
+}
+
+/// The name shape of an identifier: an email's local part or a username, with
+/// separators and case dropped, so that `J.Doe`, `j_doe` and
+/// `jdoe@example.com` share one key.  Telephone numbers have no name shape and
+/// are never related.  The key is only ever compared, never stored.
+fn related_key(kind: &str, value: &str) -> Option<u64> {
+    let source = match kind {
+        "EMAIL" => value.split('@').next().unwrap_or(value),
+        "USERNAME" => value,
+        _ => return None,
+    };
+    let canonical: String = source
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if canonical.len() < 3 {
+        return None;
+    }
+    Some(fingerprint(&["related", &canonical]))
 }
 
 fn fingerprint(parts: &[&str]) -> u64 {
@@ -216,6 +248,21 @@ impl DuplicateIndex {
                 }
             } else if self.accounts.len() < DEDUPE_CAPACITY {
                 self.accounts.insert(account, record_id);
+            }
+            if let Some(related) = related_key(kind, value) {
+                match self.related.get(&related) {
+                    Some((previous_account, previous_id))
+                        if *previous_id != record_id && *previous_account != account =>
+                    {
+                        findings.notes.push("related_identifier_for_review")
+                    }
+                    None => {
+                        if self.related.len() < DEDUPE_CAPACITY {
+                            self.related.insert(related, (account, record_id));
+                        }
+                    }
+                    _ => {}
+                }
             }
             let ident = fingerprint(&[value]);
             if let Some(ref domain) = domain {

@@ -90,7 +90,7 @@ pub fn classify_phone(text: &str) -> Option<bool> {
             _ => return None,
         }
     }
-    if has_plus && digits >= 8 && digits <= 15 {
+    if (has_plus || text.starts_with("00")) && digits >= 8 && digits <= 15 {
         return Some(true);
     }
     if digits >= 7 && digits <= 15 {
@@ -115,6 +115,60 @@ fn date_like(text: &str) -> bool {
         groups.as_slice(),
         [4, 2, 2] | [2, 2, 4] | [2, 2, 2] | [1, 2, 4] | [2, 1, 4]
     )
+}
+
+/// Schemes that make `word://…` a URL rather than `username:password`.  A
+/// reading that would split a URL into a user called `https` is not a reading.
+pub fn is_url_scheme(text: &str) -> bool {
+    matches!(
+        text.to_ascii_lowercase().as_str(),
+        "http"
+            | "https"
+            | "ftp"
+            | "ftps"
+            | "sftp"
+            | "ssh"
+            | "ws"
+            | "wss"
+            | "file"
+            | "git"
+            | "smb"
+            | "telnet"
+            | "ldap"
+            | "ldaps"
+            | "smtp"
+            | "imap"
+    )
+}
+
+/// Canonical E.164 form of a telephone number, when the text carries a country
+/// context: a leading `+` with its country code, or the `00` international
+/// prefix.  A national number has no country code that can be derived from it,
+/// so it is never guessed -- it stays as supplied, with
+/// `phone_without_country_code` on the record.
+///
+/// The original text is always kept in `phone_original`; this is the optional
+/// companion the schema allows.
+pub fn normalise_phone(text: &str) -> Option<String> {
+    let text = text.trim();
+    let plus = text.starts_with('+');
+    let zero_zero = text.starts_with("00");
+    if !plus && !zero_zero {
+        return None;
+    }
+    // `+31 (0)6 1234 5678`: a bracketed trunk prefix is not part of the number.
+    let cleaned = text.replace("(0)", "");
+    let digits: String = cleaned.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digits = if plus {
+        digits
+    } else {
+        // The `00` prefix said "international"; E.164 says the same with `+`.
+        digits.get(2..)?.to_string()
+    };
+    if digits.len() < 8 || digits.len() > 15 {
+        return None;
+    }
+    Some(format!("+{}", digits))
 }
 
 /// Whether the text can serve as a username: one token, bounded length, not an
