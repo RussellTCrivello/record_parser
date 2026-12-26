@@ -1,0 +1,1118 @@
+{
+  "generated_by": "tools/frappe_parity.py",
+  "note": "Derived from the named upstream checkout by executing its own datavault_config.py, import_utils.py and export_utils.py and by reading its DocType JSON. Do not edit by hand.",
+  "upstream": {
+    "version": "2.0.0",
+    "commit": "c8a7c0c1abc2c74fb22bc08ab4d1120a13efca09",
+    "commit_date": "2026-12-22",
+    "commit_subject": "Merge pull request #7 from josuecano22222-rgb/arena/4f03241e-datavault",
+    "config": "/tmp/dv_target/datavault/datavault_config.py",
+    "app": "datavault"
+  },
+  "primary_doctype": "Datavault Entry",
+  "password_doctype": "Password Datavault",
+  "value_fields": {
+    "url_name": {
+      "doctype": "URL Datavault",
+      "value_field": "url_name",
+      "alias": "url",
+      "label": "URL"
+    },
+    "domain_name": {
+      "doctype": "Domain Datavault",
+      "value_field": "domain_name",
+      "alias": "domain",
+      "label": "Domain"
+    },
+    "email_address": {
+      "doctype": "Email Datavault",
+      "value_field": "email_address",
+      "alias": "email",
+      "label": "Email"
+    },
+    "username": {
+      "doctype": "Username Datavault",
+      "value_field": "username",
+      "alias": "username",
+      "label": "Username"
+    },
+    "phone": {
+      "doctype": "Phone Datavault",
+      "value_field": "phone",
+      "alias": "phone",
+      "label": "Phone"
+    },
+    "password": {
+      "doctype": "Password Datavault",
+      "value_field": "password",
+      "alias": "password",
+      "label": "Password"
+    },
+    "ipv4_or_ipv6": {
+      "doctype": "IP Datavault",
+      "value_field": "ipv4_or_ipv6",
+      "alias": "ip",
+      "label": "IP"
+    },
+    "unknown": {
+      "doctype": "Unknown Datavault",
+      "value_field": "unknown",
+      "alias": "unknown",
+      "label": "Unknown"
+    }
+  },
+  "optional_fields": [
+    "unknown"
+  ],
+  "case_insensitive_fields": [
+    "domain_name",
+    "email_address",
+    "ipv4_or_ipv6"
+  ],
+  "types": [
+    {
+      "name": "USERNAME_PASSWORD",
+      "fields": [
+        "username",
+        "password"
+      ]
+    },
+    {
+      "name": "EMAIL_PASSWORD",
+      "fields": [
+        "email_address",
+        "password"
+      ]
+    },
+    {
+      "name": "PHONE_PASSWORD",
+      "fields": [
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_EMAIL_PASSWORD",
+      "fields": [
+        "url_name",
+        "email_address",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_USERNAME_PASSWORD",
+      "fields": [
+        "url_name",
+        "username",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_PHONE_PASSWORD",
+      "fields": [
+        "url_name",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "DOMAIN_EMAIL_PASSWORD",
+      "fields": [
+        "domain_name",
+        "email_address",
+        "password"
+      ]
+    },
+    {
+      "name": "DOMAIN_USERNAME_PASSWORD",
+      "fields": [
+        "domain_name",
+        "username",
+        "password"
+      ]
+    },
+    {
+      "name": "DOMAIN_PHONE_PASSWORD",
+      "fields": [
+        "domain_name",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "EMAIL_PASSWORD_IP",
+      "fields": [
+        "email_address",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "USERNAME_PASSWORD_IP",
+      "fields": [
+        "username",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "PHONE_PASSWORD_IP",
+      "fields": [
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_EMAIL_PASSWORD",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "email_address",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_USERNAME_PASSWORD",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "username",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_PHONE_PASSWORD",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_EMAIL_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "email_address",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_USERNAME_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "username",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_PHONE_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "DOMAIN_EMAIL_PASSWORD_IP",
+      "fields": [
+        "domain_name",
+        "email_address",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "DOMAIN_USERNAME_PASSWORD_IP",
+      "fields": [
+        "domain_name",
+        "username",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "DOMAIN_PHONE_PASSWORD_IP",
+      "fields": [
+        "domain_name",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_EMAIL_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "email_address",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_USERNAME_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "username",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_PHONE_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "EMAIL_USERNAME_PASSWORD",
+      "fields": [
+        "email_address",
+        "username",
+        "password"
+      ]
+    },
+    {
+      "name": "EMAIL_USERNAME_PASSWORD_IP",
+      "fields": [
+        "email_address",
+        "username",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_EMAIL_USERNAME_PASSWORD",
+      "fields": [
+        "url_name",
+        "email_address",
+        "username",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_EMAIL_USERNAME_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "email_address",
+        "username",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "DOMAIN_EMAIL_USERNAME_PASSWORD",
+      "fields": [
+        "domain_name",
+        "email_address",
+        "username",
+        "password"
+      ]
+    },
+    {
+      "name": "DOMAIN_EMAIL_USERNAME_PASSWORD_IP",
+      "fields": [
+        "domain_name",
+        "email_address",
+        "username",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_EMAIL_USERNAME_PASSWORD",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "email_address",
+        "username",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_EMAIL_USERNAME_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "email_address",
+        "username",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "EMAIL_PHONE_PASSWORD",
+      "fields": [
+        "email_address",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "EMAIL_PHONE_PASSWORD_IP",
+      "fields": [
+        "email_address",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_EMAIL_PHONE_PASSWORD",
+      "fields": [
+        "url_name",
+        "email_address",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_EMAIL_PHONE_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "email_address",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "DOMAIN_EMAIL_PHONE_PASSWORD",
+      "fields": [
+        "domain_name",
+        "email_address",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "DOMAIN_EMAIL_PHONE_PASSWORD_IP",
+      "fields": [
+        "domain_name",
+        "email_address",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_EMAIL_PHONE_PASSWORD",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "email_address",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_EMAIL_PHONE_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "email_address",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "USERNAME_PHONE_PASSWORD",
+      "fields": [
+        "username",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "USERNAME_PHONE_PASSWORD_IP",
+      "fields": [
+        "username",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_USERNAME_PHONE_PASSWORD",
+      "fields": [
+        "url_name",
+        "username",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_USERNAME_PHONE_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "username",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "DOMAIN_USERNAME_PHONE_PASSWORD",
+      "fields": [
+        "domain_name",
+        "username",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "DOMAIN_USERNAME_PHONE_PASSWORD_IP",
+      "fields": [
+        "domain_name",
+        "username",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_USERNAME_PHONE_PASSWORD",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "username",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_USERNAME_PHONE_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "username",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "EMAIL_USERNAME_PHONE_PASSWORD",
+      "fields": [
+        "email_address",
+        "username",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "EMAIL_USERNAME_PHONE_PASSWORD_IP",
+      "fields": [
+        "email_address",
+        "username",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_EMAIL_USERNAME_PHONE_PASSWORD",
+      "fields": [
+        "url_name",
+        "email_address",
+        "username",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_EMAIL_USERNAME_PHONE_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "email_address",
+        "username",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD",
+      "fields": [
+        "domain_name",
+        "email_address",
+        "username",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD_IP",
+      "fields": [
+        "domain_name",
+        "email_address",
+        "username",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "email_address",
+        "username",
+        "phone",
+        "password"
+      ]
+    },
+    {
+      "name": "URL_DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD_IP",
+      "fields": [
+        "url_name",
+        "domain_name",
+        "email_address",
+        "username",
+        "phone",
+        "password",
+        "ipv4_or_ipv6"
+      ]
+    }
+  ],
+  "type_options_in_field": [
+    "USERNAME_PASSWORD",
+    "EMAIL_PASSWORD",
+    "PHONE_PASSWORD",
+    "URL_EMAIL_PASSWORD",
+    "URL_USERNAME_PASSWORD",
+    "URL_PHONE_PASSWORD",
+    "DOMAIN_EMAIL_PASSWORD",
+    "DOMAIN_USERNAME_PASSWORD",
+    "DOMAIN_PHONE_PASSWORD",
+    "EMAIL_PASSWORD_IP",
+    "USERNAME_PASSWORD_IP",
+    "PHONE_PASSWORD_IP",
+    "URL_DOMAIN_EMAIL_PASSWORD",
+    "URL_DOMAIN_USERNAME_PASSWORD",
+    "URL_DOMAIN_PHONE_PASSWORD",
+    "URL_EMAIL_PASSWORD_IP",
+    "URL_USERNAME_PASSWORD_IP",
+    "URL_PHONE_PASSWORD_IP",
+    "DOMAIN_EMAIL_PASSWORD_IP",
+    "DOMAIN_USERNAME_PASSWORD_IP",
+    "DOMAIN_PHONE_PASSWORD_IP",
+    "URL_DOMAIN_EMAIL_PASSWORD_IP",
+    "URL_DOMAIN_USERNAME_PASSWORD_IP",
+    "URL_DOMAIN_PHONE_PASSWORD_IP",
+    "EMAIL_USERNAME_PASSWORD",
+    "EMAIL_USERNAME_PASSWORD_IP",
+    "URL_EMAIL_USERNAME_PASSWORD",
+    "URL_EMAIL_USERNAME_PASSWORD_IP",
+    "DOMAIN_EMAIL_USERNAME_PASSWORD",
+    "DOMAIN_EMAIL_USERNAME_PASSWORD_IP",
+    "URL_DOMAIN_EMAIL_USERNAME_PASSWORD",
+    "URL_DOMAIN_EMAIL_USERNAME_PASSWORD_IP",
+    "EMAIL_PHONE_PASSWORD",
+    "EMAIL_PHONE_PASSWORD_IP",
+    "URL_EMAIL_PHONE_PASSWORD",
+    "URL_EMAIL_PHONE_PASSWORD_IP",
+    "DOMAIN_EMAIL_PHONE_PASSWORD",
+    "DOMAIN_EMAIL_PHONE_PASSWORD_IP",
+    "URL_DOMAIN_EMAIL_PHONE_PASSWORD",
+    "URL_DOMAIN_EMAIL_PHONE_PASSWORD_IP",
+    "USERNAME_PHONE_PASSWORD",
+    "USERNAME_PHONE_PASSWORD_IP",
+    "URL_USERNAME_PHONE_PASSWORD",
+    "URL_USERNAME_PHONE_PASSWORD_IP",
+    "DOMAIN_USERNAME_PHONE_PASSWORD",
+    "DOMAIN_USERNAME_PHONE_PASSWORD_IP",
+    "URL_DOMAIN_USERNAME_PHONE_PASSWORD",
+    "URL_DOMAIN_USERNAME_PHONE_PASSWORD_IP",
+    "EMAIL_USERNAME_PHONE_PASSWORD",
+    "EMAIL_USERNAME_PHONE_PASSWORD_IP",
+    "URL_EMAIL_USERNAME_PHONE_PASSWORD",
+    "URL_EMAIL_USERNAME_PHONE_PASSWORD_IP",
+    "DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD",
+    "DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD_IP",
+    "URL_DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD",
+    "URL_DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD_IP"
+  ],
+  "max_value_chars": 140,
+  "import_labels": {
+    "url_name": "Url Name",
+    "domain_name": "Domain Name",
+    "email_address": "Email Address",
+    "username": "Username",
+    "phone": "Phone",
+    "password": "Password",
+    "ipv4_or_ipv6": "Ipv4 OR Ipv6",
+    "unknown": "Unknown"
+  },
+  "import_fieldnames": [
+    " Ipv4 OR Ipv6",
+    "domain_name",
+    "email_address",
+    "entry_name",
+    "ipv4_or_ipv6",
+    "name",
+    "naming_series",
+    "password",
+    "phone",
+    "type",
+    "unknown",
+    "url_name",
+    "username"
+  ],
+  "padded_header_aliases": {
+    " Ipv4 OR Ipv6": "ipv4_or_ipv6"
+  },
+  "header_aliases": {
+    "urlname": "url_name",
+    "url": "url_name",
+    "domainname": "domain_name",
+    "domain": "domain_name",
+    "emailaddress": "email_address",
+    "email": "email_address",
+    "username": "username",
+    "phone": "phone",
+    "password": "password",
+    "ipv4oripv6": "ipv4_or_ipv6",
+    "ip": "ipv4_or_ipv6",
+    "unknown": "unknown",
+    "ipaddress": "ipv4_or_ipv6",
+    "type": "type",
+    "combinationtype": "type",
+    "namingseries": "naming_series",
+    "entryid": "entry_name",
+    "datavaultentryid": "entry_name",
+    "entryname": "entry_name",
+    "name": "name",
+    "id": "name"
+  },
+  "ignored_headers": [
+    "__islocal",
+    "__unsaved",
+    "creation",
+    "docstatus",
+    "doctype",
+    "idx",
+    "modified",
+    "modified_by",
+    "owner",
+    "parent",
+    "parentfield",
+    "parenttype"
+  ],
+  "formula_trigger_chars": [
+    "=",
+    "+",
+    "-",
+    "@",
+    "\t",
+    "\r"
+  ],
+  "illegal_xml_characters": "[\\000-\\010]|[\\013-\\014]|[\\016-\\037]|\\uFEFF|\\uFFFE|\\uFFFF|[\\uD800-\\uDFFF]",
+  "literal_sheet_name": "Data Export",
+  "csv_escape": [
+    [
+      "plain",
+      "plain"
+    ],
+    [
+      "",
+      ""
+    ],
+    [
+      "=1+1",
+      "'=1+1"
+    ],
+    [
+      "+1+1",
+      "'+1+1"
+    ],
+    [
+      "-1+1",
+      "'-1+1"
+    ],
+    [
+      "@SUM(A1)",
+      "'@SUM(A1)"
+    ],
+    [
+      "\t=1+1",
+      "'\t=1+1"
+    ],
+    [
+      "\r=1+1",
+      "'\r=1+1"
+    ],
+    [
+      "'=1+1",
+      "''=1+1"
+    ],
+    [
+      "''=1+1",
+      "'''=1+1"
+    ],
+    [
+      "'plain",
+      "'plain"
+    ],
+    [
+      "a,b",
+      "a,b"
+    ],
+    [
+      "say \"hi\"",
+      "say \"hi\""
+    ],
+    [
+      "line\nbreak",
+      "line\nbreak"
+    ],
+    [
+      "carriage\rreturn",
+      "carriage\rreturn"
+    ],
+    [
+      "crlf\r\nbreak",
+      "crlf\r\nbreak"
+    ],
+    [
+      "  padded  ",
+      "  padded  "
+    ],
+    [
+      "trailing\t",
+      "trailing\t"
+    ],
+    [
+      "ünïcode",
+      "ünïcode"
+    ],
+    [
+      "😀",
+      "😀"
+    ],
+    [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  ],
+  "csv_roundtrip": [
+    [
+      "plain",
+      "plain"
+    ],
+    [
+      "",
+      ""
+    ],
+    [
+      "=1+1",
+      "=1+1"
+    ],
+    [
+      "+1+1",
+      "+1+1"
+    ],
+    [
+      "-1+1",
+      "-1+1"
+    ],
+    [
+      "@SUM(A1)",
+      "@SUM(A1)"
+    ],
+    [
+      "\t=1+1",
+      "\t=1+1"
+    ],
+    [
+      "\r=1+1",
+      "\r=1+1"
+    ],
+    [
+      "'=1+1",
+      "'=1+1"
+    ],
+    [
+      "''=1+1",
+      "''=1+1"
+    ],
+    [
+      "'plain",
+      "'plain"
+    ],
+    [
+      "a,b",
+      "a,b"
+    ],
+    [
+      "say \"hi\"",
+      "say \"hi\""
+    ],
+    [
+      "line\nbreak",
+      "line\nbreak"
+    ],
+    [
+      "carriage\rreturn",
+      "carriage\rreturn"
+    ],
+    [
+      "crlf\r\nbreak",
+      "crlf\r\nbreak"
+    ],
+    [
+      "  padded  ",
+      "  padded  "
+    ],
+    [
+      "trailing\t",
+      "trailing\t"
+    ],
+    [
+      "ünïcode",
+      "ünïcode"
+    ],
+    [
+      "😀",
+      "😀"
+    ],
+    [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  ],
+  "doctypes": {
+    "Datavault Entry": {
+      "autoname": "naming_series:",
+      "naming_rule": "By \"Naming Series\" field",
+      "fields": {
+        "naming_series": {
+          "fieldtype": "Select",
+          "label": "Naming Series",
+          "reqd": true,
+          "unique": false,
+          "default": "DER-.####",
+          "options": "DER-.####\nDER-.YY.-.####",
+          "max_chars": null
+        },
+        "type": {
+          "fieldtype": "Select",
+          "label": "Type",
+          "reqd": false,
+          "unique": false,
+          "default": null,
+          "options": "\nUSERNAME_PASSWORD\nEMAIL_PASSWORD\nPHONE_PASSWORD\nURL_EMAIL_PASSWORD\nURL_USERNAME_PASSWORD\nURL_PHONE_PASSWORD\nDOMAIN_EMAIL_PASSWORD\nDOMAIN_USERNAME_PASSWORD\nDOMAIN_PHONE_PASSWORD\nEMAIL_PASSWORD_IP\nUSERNAME_PASSWORD_IP\nPHONE_PASSWORD_IP\nURL_DOMAIN_EMAIL_PASSWORD\nURL_DOMAIN_USERNAME_PASSWORD\nURL_DOMAIN_PHONE_PASSWORD\nURL_EMAIL_PASSWORD_IP\nURL_USERNAME_PASSWORD_IP\nURL_PHONE_PASSWORD_IP\nDOMAIN_EMAIL_PASSWORD_IP\nDOMAIN_USERNAME_PASSWORD_IP\nDOMAIN_PHONE_PASSWORD_IP\nURL_DOMAIN_EMAIL_PASSWORD_IP\nURL_DOMAIN_USERNAME_PASSWORD_IP\nURL_DOMAIN_PHONE_PASSWORD_IP\nEMAIL_USERNAME_PASSWORD\nEMAIL_USERNAME_PASSWORD_IP\nURL_EMAIL_USERNAME_PASSWORD\nURL_EMAIL_USERNAME_PASSWORD_IP\nDOMAIN_EMAIL_USERNAME_PASSWORD\nDOMAIN_EMAIL_USERNAME_PASSWORD_IP\nURL_DOMAIN_EMAIL_USERNAME_PASSWORD\nURL_DOMAIN_EMAIL_USERNAME_PASSWORD_IP\nEMAIL_PHONE_PASSWORD\nEMAIL_PHONE_PASSWORD_IP\nURL_EMAIL_PHONE_PASSWORD\nURL_EMAIL_PHONE_PASSWORD_IP\nDOMAIN_EMAIL_PHONE_PASSWORD\nDOMAIN_EMAIL_PHONE_PASSWORD_IP\nURL_DOMAIN_EMAIL_PHONE_PASSWORD\nURL_DOMAIN_EMAIL_PHONE_PASSWORD_IP\nUSERNAME_PHONE_PASSWORD\nUSERNAME_PHONE_PASSWORD_IP\nURL_USERNAME_PHONE_PASSWORD\nURL_USERNAME_PHONE_PASSWORD_IP\nDOMAIN_USERNAME_PHONE_PASSWORD\nDOMAIN_USERNAME_PHONE_PASSWORD_IP\nURL_DOMAIN_USERNAME_PHONE_PASSWORD\nURL_DOMAIN_USERNAME_PHONE_PASSWORD_IP\nEMAIL_USERNAME_PHONE_PASSWORD\nEMAIL_USERNAME_PHONE_PASSWORD_IP\nURL_EMAIL_USERNAME_PHONE_PASSWORD\nURL_EMAIL_USERNAME_PHONE_PASSWORD_IP\nDOMAIN_EMAIL_USERNAME_PHONE_PASSWORD\nDOMAIN_EMAIL_USERNAME_PHONE_PASSWORD_IP\nURL_DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD\nURL_DOMAIN_EMAIL_USERNAME_PHONE_PASSWORD_IP",
+          "max_chars": null
+        },
+        "url_name": {
+          "fieldtype": "Link",
+          "label": "Url Name",
+          "reqd": false,
+          "unique": false,
+          "default": null,
+          "options": "URL Datavault",
+          "max_chars": null
+        },
+        "domain_name": {
+          "fieldtype": "Link",
+          "label": "Domain Name",
+          "reqd": false,
+          "unique": false,
+          "default": null,
+          "options": "Domain Datavault",
+          "max_chars": null
+        },
+        "email_address": {
+          "fieldtype": "Link",
+          "label": "Email Address",
+          "reqd": false,
+          "unique": false,
+          "default": null,
+          "options": "Email Datavault",
+          "max_chars": null
+        },
+        "username": {
+          "fieldtype": "Link",
+          "label": "Username",
+          "reqd": false,
+          "unique": false,
+          "default": null,
+          "options": "Username Datavault",
+          "max_chars": null
+        },
+        "password": {
+          "fieldtype": "Link",
+          "label": "Password",
+          "reqd": false,
+          "unique": false,
+          "default": null,
+          "options": "Password Datavault",
+          "max_chars": null
+        },
+        "unknown": {
+          "fieldtype": "Link",
+          "label": "Unknown",
+          "reqd": false,
+          "unique": false,
+          "default": null,
+          "options": "Unknown Datavault",
+          "max_chars": null
+        },
+        "ipv4_or_ipv6": {
+          "fieldtype": "Link",
+          "label": " Ipv4 OR Ipv6",
+          "reqd": false,
+          "unique": false,
+          "default": null,
+          "options": "IP Datavault",
+          "max_chars": null
+        },
+        "phone": {
+          "fieldtype": "Link",
+          "label": "Phone",
+          "reqd": false,
+          "unique": false,
+          "default": null,
+          "options": "Phone Datavault",
+          "max_chars": null
+        }
+      }
+    },
+    "URL Datavault": {
+      "autoname": null,
+      "naming_rule": null,
+      "fields": {
+        "url_name": {
+          "fieldtype": "Data",
+          "label": "URL Name",
+          "reqd": true,
+          "unique": true,
+          "default": null,
+          "options": null,
+          "max_chars": 140
+        }
+      }
+    },
+    "Domain Datavault": {
+      "autoname": null,
+      "naming_rule": null,
+      "fields": {
+        "domain_name": {
+          "fieldtype": "Data",
+          "label": "Domain Name",
+          "reqd": true,
+          "unique": true,
+          "default": null,
+          "options": null,
+          "max_chars": 140
+        }
+      }
+    },
+    "Email Datavault": {
+      "autoname": null,
+      "naming_rule": null,
+      "fields": {
+        "email_address": {
+          "fieldtype": "Data",
+          "label": "Email Address",
+          "reqd": true,
+          "unique": true,
+          "default": null,
+          "options": null,
+          "max_chars": 140
+        }
+      }
+    },
+    "Username Datavault": {
+      "autoname": null,
+      "naming_rule": null,
+      "fields": {
+        "username": {
+          "fieldtype": "Data",
+          "label": "Username",
+          "reqd": true,
+          "unique": true,
+          "default": null,
+          "options": null,
+          "max_chars": 140
+        }
+      }
+    },
+    "Phone Datavault": {
+      "autoname": null,
+      "naming_rule": null,
+      "fields": {
+        "phone": {
+          "fieldtype": "Data",
+          "label": "Phone",
+          "reqd": true,
+          "unique": true,
+          "default": null,
+          "options": null,
+          "max_chars": 140
+        }
+      }
+    },
+    "Password Datavault": {
+      "autoname": null,
+      "naming_rule": null,
+      "fields": {
+        "password": {
+          "fieldtype": "Data",
+          "label": "Password",
+          "reqd": true,
+          "unique": true,
+          "default": null,
+          "options": null,
+          "max_chars": 140
+        }
+      }
+    },
+    "IP Datavault": {
+      "autoname": null,
+      "naming_rule": null,
+      "fields": {
+        "ipv4_or_ipv6": {
+          "fieldtype": "Data",
+          "label": " Ipv4 OR Ipv6",
+          "reqd": true,
+          "unique": true,
+          "default": null,
+          "options": null,
+          "max_chars": 140
+        }
+      }
+    },
+    "Unknown Datavault": {
+      "autoname": null,
+      "naming_rule": null,
+      "fields": {
+        "unknown": {
+          "fieldtype": "Data",
+          "label": "Unknown",
+          "reqd": true,
+          "unique": true,
+          "default": null,
+          "options": null,
+          "max_chars": 140
+        }
+      }
+    }
+  },
+  "databases": [
+    "mariadb",
+    "postgres"
+  ]
+}

@@ -33,7 +33,7 @@ import time
 
 # Bumped whenever the report changes: a pasted run can then be attributed to
 # the script that produced it, which is not otherwise possible.
-REVISION = 7
+REVISION = 8
 
 CHECKS = 0
 FAILURES: list[str] = []
@@ -536,6 +536,80 @@ def section_read_purity(corpus: Corpus) -> None:
     wal = [name for name in after_optimize if name.endswith(("-wal", "-shm"))]
     non_empty = [name for name in wal if after_optimize[name][0] > 0]
     check(non_empty == [], "a checkpoint leaves no non-empty WAL behind", ", ".join(non_empty))
+
+
+def section_frappe_compat(corpus: Corpus) -> None:
+    """The Frappe "Datavault" app must accept what `organize` produces.
+
+    `datavault organize` exists to feed that app, and the app reads spreadsheets,
+    never SQLite.  This stage proves the contract offline (headers, labels, the
+    56 types, the 140-character limit, the CSV/XLSX conventions, and the promise
+    that the artifact is refused rather than altered) against the committed
+    fixture, and runs the whole artifact -> CSV/XLSX -> read-back chain on a
+    sample that covers every combination type.  With a checkout of the app
+    (DATAVAULT_UPSTREAM=...) the same script also runs the app's own analyzer
+    over the sample; without one it says so instead of pretending.
+    """
+
+    section("stage 17: Frappe Datavault import compatibility")
+    script = os.path.join(ROOT, "tools", "verify_frappe_compat.py")
+    if not os.path.exists(script):
+        fail("tools/verify_frappe_compat.py is present")
+        return
+
+    workdir = tempfile.mkdtemp(prefix="frappe-compat-", dir=corpus.dir)
+    sample = os.path.join(workdir, "import.sqlite")
+    csv_file = os.path.join(workdir, "import.csv")
+    xlsx_file = os.path.join(workdir, "import.xlsx")
+
+    code, out, err = run([sys.executable, str(script), "--make-sample", sample])
+    check(code == 0, "a sample artifact covering every combination is built", (err or out).strip()[-200:])
+    if code != 0:
+        return
+
+    # 1. The committed contract: headers, labels, types, limits and conventions.
+    code, out, err = run([sys.executable, str(script)])
+    check(code == 0, "the committed import contract matches our artifact and writer",
+          (err or out).strip()[-300:])
+    total = re.search(r"^(\d+) checks, (\d+) failed", out, re.MULTILINE)
+    if total:
+        check(int(total.group(2)) == 0, "contract section reports no failures", out.strip()[-200:])
+
+    # 2. The projection: artifact -> CSV and XLSX -> read back unchanged.
+    converter = os.path.join(ROOT, "tools", "organize_to_import.py")
+    code, out, err = run([
+        sys.executable, str(converter), "--artifact", sample,
+        "--csv", csv_file, "--xlsx", xlsx_file, "--quiet",
+    ])
+    check(code == 0, "the artifact converts to CSV and XLSX", (err or out).strip()[-300:])
+    if code != 0:
+        return
+    code, out, err = run([
+        sys.executable, str(script), "--artifact", sample,
+        "--csv", csv_file, "--xlsx", xlsx_file,
+    ])
+    check(code == 0, "every row and cell survives the conversion", (err or out).strip()[-300:])
+
+    # 3. A cell the writer must protect, and a row it must refuse.
+    with open(csv_file, "rb") as handle:
+        content = handle.read()
+    check(b"\xef\xbb\xbf" in content[:3], "the CSV carries a UTF-8 BOM for Excel")
+    check(b"'=1+1" in content, "a formula-looking password is written with the escape marker")
+
+    # 4. The app's own code, when a checkout is available.
+    upstream = os.environ.get("DATAVAULT_UPSTREAM")
+    if upstream and os.path.isdir(upstream):
+        code, out, err = run([
+            sys.executable, str(script), "--upstream", upstream,
+            "--artifact", sample, "--csv", csv_file, "--xlsx", xlsx_file,
+        ])
+        check(code == 0, "the app's own importer accepts every row", (err or out).strip()[-400:])
+        check("drift" in out, "the app's rules still match the committed fixtures", out.strip()[-200:])
+    else:
+        SKIPPED.append(
+            "stage 17: the app's own analyzer (set DATAVAULT_UPSTREAM to a checkout of "
+            "https://github.com/josuecano22222-rgb/Datavault)"
+        )
 
 
 def section_oracle_audit() -> None:
@@ -1134,6 +1208,7 @@ def main() -> int:
         if args.stress:
             section_stress(corpus, args.stress)
         section_read_purity(corpus)
+        section_frappe_compat(corpus)
         section_oracle_audit()
     finally:
         if args.keep:

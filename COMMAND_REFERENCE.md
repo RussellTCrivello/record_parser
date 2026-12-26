@@ -861,6 +861,27 @@ datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra
   cannot be written; `2` invalid option value (unknown `--type`,
   `--max-expansions 0`).
 
+#### Getting the artifact into the app
+
+The artifact is SQLite; the Frappe `Datavault` app is not. It runs on MariaDB or
+PostgreSQL, refuses SQLite at installation, and takes bulk data only through Data
+Import (CSV/XLS/XLSX). Two tools close that gap:
+
+```text
+python .\tools\organize_to_import.py --artifact .\import.sqlite --csv .\import.csv --xlsx .\import.xlsx
+python .\tools\verify_frappe_compat.py --upstream ..\Datavault --artifact .\import.sqlite --csv .\import.csv --xlsx .\import.xlsx
+```
+
+`organize_to_import.py` writes the nine label headers the importer maps (`Type`,
+`Url Name`, `Domain Name`, `Email Address`, `Username`, `Phone`, `Password`,
+`Ipv4 OR Ipv6`, `Unknown`) with Frappe's CSV escaping and literal-string XLSX
+cells, refuses to write a file that would have to change a value, and reports
+the rows the target database will refuse as duplicates (`--db mariadb|postgres`).
+`verify_frappe_compat.py` runs the app's own analyzer over every row and cell
+(`--upstream`), or, without a checkout, the committed contract fixture plus an
+artifact → CSV/XLSX → read-back projection. [docs/FRAPPE_COMPATIBILITY.md](docs/FRAPPE_COMPATIBILITY.md)
+is the audit behind both.
+
 
 ### `extract` — structured, classified records out of raw text
 
