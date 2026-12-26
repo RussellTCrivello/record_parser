@@ -1,6 +1,6 @@
 # datavault — Complete Command Reference
 
-`datavault` 1.0.0 is a storage-first, deduplicating record index: it discovers
+`datavault` 2.0.0 is a storage-first, deduplicating record index: it discovers
 text files, recognises structured values inside each line (URLs, emails,
 domains, IPs, credentials, tokens, …), stores a compact dictionary-encoded
 index in SQLite, keeps original payloads in a compressed block archive, and
@@ -8,7 +8,7 @@ produces on-demand CSV/XLSX exports.
 
 This document covers **every command** and **every setting of every command**.
 For each command it first reproduces the full `--help` text exactly as printed
-by the built binary (`datavault 1.0.0`), followed by a complete description of
+by the built binary (`datavault 2.0.0`), followed by a complete description of
 each setting: syntax, default value, and effect. Behaviour that is not visible
 in `--help` (exit codes, defaults applied in code, side effects, edge cases)
 is documented from the source. Each command section also carries worked
@@ -28,7 +28,7 @@ described), `ACCEPTANCE_REPORT.md` (verification history).
 
 
 ```text
-datavault 1.0.0
+datavault 2.0.0
 Storage-first, deduplicating record index with on-demand CSV/XLSX exports.
 
 USAGE:
@@ -52,6 +52,7 @@ SUBCOMMANDS:
     index       Rebuild duplicate groups and SQLite query statistics
     jobs        List running and completed jobs with live metrics
     optimize    WAL checkpoint, ANALYZE and optional VACUUM
+    report      Analytics and data-quality report for indexed records
     restore     Restore a vault snapshot
     resume      Continue interrupted / pending scan jobs
     scan        Discover files, recognise records and build the compact index
@@ -66,7 +67,7 @@ SUBCOMMANDS:
 |---|---|---|
 | `--vault <PATH>` | resolved as below | Vault directory. **Global**: accepted before or after the subcommand (`datavault --vault V scan …` and `datavault scan … --vault V` are equivalent). |
 | `-h`, `--help` | — | Print help and exit 0. `datavault help <command>` prints the same long help for a subcommand. |
-| `-V`, `--version` | — | Print `datavault 1.0.0` and exit 0. |
+| `-V`, `--version` | — | Print `datavault 2.0.0` and exit 0. |
 
 **Vault resolution** (when `--vault` is omitted), in order:
 
@@ -209,7 +210,7 @@ following are written or read by the program itself:
 
 | Key | Written by | Read by | Meaning |
 |---|---|---|---|
-| `schema_version` | vault open/migrations | vault open | Schema version (`4` current). Older vaults are migrated automatically on open. Do not hand-edit. |
+| `schema_version` | vault open/migrations | vault open | Schema version (`5` current). Older vaults are migrated automatically on open. Do not hand-edit. |
 | `store_secrets` | every scan (`1`/`0`) | — (record) | Whether the last scan retained sensitive values exactly (encrypted). Seeded `1` on new vaults. |
 | `no_source_paths` | every scan (`1`/`0`) | `compress` | Whether the last scan stored keyed path identifiers instead of plaintext paths. |
 | `max_display_bytes` | every scan | `classify` | Display truncation applied by the last scan; `classify` reuses it. |
@@ -746,6 +747,102 @@ group counts. Sizes are human-formatted (B / KiB / MiB). JSON keys:
 `savings_percentage`, `external_originals_retained_bytes`,
 `effective_footprint_bytes`, `files`, `unique_files`, `records`,
 `unique_records`. Requires an existing vault; creates nothing.
+
+### `report` — analytics and data-quality reporting
+
+
+```text
+datavault-report 
+Analytics and data-quality report for indexed records
+
+USAGE:
+    datavault report [OPTIONS]
+
+OPTIONS:
+        --format <FORMAT>    Report format [default: text] [possible values: text, json, markdown,
+                             csv]
+    -h, --help               Print help information
+        --output <PATH>      Write to PATH instead of stdout; - means stdout
+        --persist            Store a canonical JSON snapshot in report_statistics
+        --vault <PATH>       Vault directory (DATAVAULT_HOME, or <home>/.datavault)
+```
+
+#### Settings
+
+| Setting | Default | Description |
+|---|---|---|
+| `--format <FORMAT>` | `text` | Output format: `text`, `json`, `markdown`, or `csv`. JSON is one object on stdout; Markdown and text are human-readable reports; CSV is a tidy, machine-readable metric stream. |
+| `--output <PATH>` | stdout | Write the rendered report to `PATH`, creating missing parent directories. `-` explicitly means stdout. No report file is created implicitly. |
+| `--persist` | off | Insert the canonical JSON representation into `report_statistics` (`id`, `captured_at`, `payload`) and print the snapshot id to stderr. This happens regardless of the selected display format. |
+| `--vault <PATH>` | global default | Existing vault to analyse. Like other observation commands, `report` does not create a missing vault. |
+
+#### Examples
+
+```text
+# Human-readable report on stdout
+datavault --vault <VAULT> report
+
+# Machine-readable JSON, including all detail sections
+datavault --vault <VAULT> report --format json
+
+# Markdown file for sharing or archival
+datavault --vault <VAULT> report --format markdown --output report.md
+
+# Tidy CSV for spreadsheets or SQL/import pipelines
+datavault --vault <VAULT> report --format csv --output report.csv
+
+# Persist a canonical JSON snapshot while displaying Markdown
+datavault --vault <VAULT> report --format markdown --persist
+```
+
+#### Behaviour and output schema
+
+All sections are computed from one SQLite read snapshot, so a concurrent scan
+cannot make the summary and detail rows describe different moments. The report
+reads indexed metadata and processing errors; it does not read or decrypt
+record values. It requires an existing vault and uses the normal exit codes
+(`0` success, `1` vault/SQLite/IO failure, `2` command-line usage failure).
+
+- **`summary`**: source count, total records, status-valid and status-invalid
+  records, distinct normalized and exact fingerprints, processing-error and
+  distinct-error-path counts, sources with nonzero `source_files.status`, and
+  the minimum/maximum source `indexed_at` timestamps. `unique_records` means
+  distinct `norm_fp`; `unique_exact_records` means distinct `exact_fp`.
+- **`quality`**: `malformed_records` counts status-invalid rows plus rows whose
+  classification or tags explicitly contain `INVALID`. Unknown-format,
+  partially-recognized, partial-record, ambiguous-boundary, and confidence
+  below 500 counts are separate independent flags. `needs_review_records` is
+  their union; it is a review queue, not an assertion that every such row is
+  corrupt. Status-valid rows can still need review.
+- **`classifications`**: mutually exclusive composite classification labels
+  from `classification_dictionary`, with record/valid/invalid counts, distinct
+  normalized fingerprints, and average confidence. Orphaned class ids are
+  reported as `UNKNOWN_FORMAT` rather than dropped.
+- **`categories`**: field-category counts expanded from `category_mask`.
+  These counts overlap because one record can contain several categories.
+  Bits outside the current recognizer are retained under `unmapped`.
+- **`confidence_bands`**: mutually exclusive bands `0-499`, `500-799`,
+  `800-949`, `950-1000`, and defensive `>1000`, with counts and percentages.
+- **`duplicates`**: file, exact-record, and normalized-record duplicate group
+  counts, rows belonging to those groups, and excess rows (`total - distinct`).
+  These are computed on demand; no duplicate table is created.
+- **`sources`**: every source, including zero-record and failed sources, with
+  stored path/id, indexing timestamp and UTC day, source status, record and
+  duplicate counts, distinct normalized records, and nullable average
+  confidence. A zero-record source has `average_confidence: null` in JSON/CSV.
+- **`time_series`**: per-UTC-day aggregates derived from
+  `source_files.indexed_at` (not record creation time), including zero-record
+  days and an `unknown` bucket if a timestamp cannot be formatted.
+- **`tags`**: structural dictionary tags with overlapping record counts.
+- **`errors`**: processing errors grouped by `error_kind`, with error/path
+  counts and first/last timestamps.
+
+CSV uses the header `section,key,metric,value`. Each row is one metric, for
+example `classification,REPORT_URL_EMAIL,records,3` or
+`source,/data/a.log,duplicate_records,2`. This long-form representation keeps
+all report sections in one valid CSV file without losing their different
+schemas. JSON and persisted payloads use the same field names as the sections
+above; Markdown contains the corresponding tables.
 
 ### `verify` — integrity verification
 
@@ -1352,7 +1449,7 @@ command (or a fresh `scan`) to continue the work.
 
 
 ```text
-datavault 1.0.0
+datavault 2.0.0
 Storage-first, deduplicating record index with on-demand CSV/XLSX exports.
 
 USAGE:
@@ -1376,6 +1473,7 @@ SUBCOMMANDS:
     index       Rebuild duplicate groups and SQLite query statistics
     jobs        List running and completed jobs with live metrics
     optimize    WAL checkpoint, ANALYZE and optional VACUUM
+    report      Analytics and data-quality report for indexed records
     restore     Restore a vault snapshot
     resume      Continue interrupted / pending scan jobs
     scan        Discover files, recognise records and build the compact index
@@ -1392,7 +1490,7 @@ SUBCOMMANDS:
 | `[COMMAND]` (positional) | *(none)* | When given, prints the long help of that subcommand (equivalent to `datavault <COMMAND> --help`). With no argument, prints the top-level help (equivalent to `datavault --help`). Unknown command names exit 2. |
 
 Additionally, every command accepts `-h`/`--help` (exit 0) and the top level
-accepts `-V`/`--version` (prints `datavault 1.0.0`, exit 0).
+accepts `-V`/`--version` (prints `datavault 2.0.0`, exit 0).
 
 #### Examples
 
@@ -1413,7 +1511,7 @@ datavault --version
 
 ```text
 <vault>/
-  vault.db              SQLite database (schema v4, WAL mode: vault.db-wal / vault.db-shm sidecars)
+  vault.db              SQLite database (schema v5, WAL mode: vault.db-wal / vault.db-shm sidecars)
   vault.key             32 random bytes, mode 0600 (Unix): HMAC key for keyed paths/fingerprints
                         and keystream/MAC key for encrypted sensitive values. Losing it makes
                         encrypted values and keyed paths unrecoverable — back it up with the vault.
@@ -1430,5 +1528,6 @@ fingerprint, mode, line count, status), `classification_dictionary`,
 `field_dictionary` (category + keyed value hash → display and/or encrypted
 value), `record_index` (packed per-record metadata and field references),
 `processing_jobs`, `processing_errors`, `storage_statistics` (snapshots from
-`stats --persist`).
+`stats --persist`), and `report_statistics` (canonical JSON snapshots from
+`report --persist`).
 

@@ -10,6 +10,7 @@ pub const SCHEMA: &str = include_str!("../migrations/001_init.sql");
 pub const MIGRATION_002: &str = include_str!("../migrations/002_drop_unused_indexes.sql");
 pub const MIGRATION_003: &str = include_str!("../migrations/003_packed_fields.sql");
 pub const MIGRATION_004: &str = include_str!("../migrations/004_compact_columns.sql");
+pub const MIGRATION_005: &str = include_str!("../migrations/005_report_statistics.sql");
 
 pub struct Vault {
     pub root: PathBuf,
@@ -416,7 +417,7 @@ pub fn remove_source_paths(conn: &Connection, key: &[u8]) -> Result<usize> {
 pub fn init_schema(conn: &Connection) -> Result<()> {
     if !table_exists(conn, "record_index")? {
         conn.execute_batch(SCHEMA)?;
-        set_meta(conn, "schema_version", "4")?;
+        set_meta(conn, "schema_version", "5")?;
     } else {
         let version = get_meta(conn, "schema_version")?
             .and_then(|v| v.parse::<i64>().ok())
@@ -430,6 +431,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         if version < 4 {
             migrate_v4(conn)?;
             set_meta(conn, "schema_version", "4")?;
+        }
+        if version < 5 {
+            conn.execute_batch(MIGRATION_005)?;
+            set_meta(conn, "schema_version", "5")?;
         }
     }
     conn.execute(

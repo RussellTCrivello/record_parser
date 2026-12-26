@@ -5,6 +5,7 @@ mod hw;
 mod ingest;
 mod pipeline;
 mod recognize;
+mod report;
 mod search;
 mod stats;
 mod util;
@@ -42,6 +43,8 @@ enum Command {
     Export(ExportArgs),
     /// Report measured storage accounting
     Stats(StatsArgs),
+    /// Analytics and data-quality report for indexed records
+    Report(ReportArgs),
     /// Verify database, archive blocks and source references
     Verify(VerifyArgs),
     /// Continue interrupted / pending scan jobs
@@ -207,6 +210,21 @@ struct StatsArgs {
     #[clap(long)]
     json: bool,
     #[clap(long, help = "Store this measurement in storage_statistics")]
+    persist: bool,
+}
+
+#[derive(Parser, Debug)]
+struct ReportArgs {
+    #[clap(
+        long,
+        default_value = "text",
+        possible_values = ["text", "json", "markdown", "csv"],
+        help = "Report format"
+    )]
+    format: String,
+    #[clap(long, value_name = "PATH", help = "Write to PATH instead of stdout; - means stdout")]
+    output: Option<String>,
+    #[clap(long, help = "Store a canonical JSON snapshot in report_statistics")]
     persist: bool,
 }
 
@@ -666,6 +684,22 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
                 a.json,
                 crate::hw::profile(Some(&vault)),
             );
+            Ok(())
+        }
+        Command::Report(a) => {
+            let options = report::ReportOptions {
+                format: a.format,
+                output: a.output,
+                persist: a.persist,
+            };
+            let outcome = report::run(&vault, &options)
+                .map_err(|e| { eprintln!("error: report failed: {}", e); 1 })?;
+            if let Some(ref path) = outcome.output {
+                eprintln!("report: wrote {} ({} bytes)", path.display(), outcome.bytes);
+            }
+            if let Some(id) = outcome.persisted_id {
+                eprintln!("report: persisted snapshot #{} in report_statistics", id);
+            }
             Ok(())
         }
         Command::Verify(_a) => {

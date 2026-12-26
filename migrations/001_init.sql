@@ -1,7 +1,7 @@
--- DataVault schema, version 4 (current).
+-- DataVault schema, version 5 (current).
 --
 -- Fresh databases are created directly at this shape (db::init_schema sets
--- schema_version = 4 after executing this file). Databases created by older
+-- schema_version = 5 after executing this file). Databases created by older
 -- builds are upgraded through 002/003/004 plus the table rebuilds in
 -- db::migrate_v3 / db::migrate_v4.
 --
@@ -17,6 +17,7 @@
 --   processing_jobs         persistent scan job lifecycle + counters
 --   processing_errors       per-file failure record (never silent)
 --   storage_statistics      snapshots written by `stats --persist`
+--   report_statistics       canonical JSON snapshots written by `report --persist`
 
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -127,6 +128,12 @@ CREATE TABLE IF NOT EXISTS storage_statistics (
     unique_records    INTEGER NOT NULL,
     dedup_bytes_saved INTEGER NOT NULL,
     net_savings       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS report_statistics (
+    id          INTEGER PRIMARY KEY,
+    captured_at INTEGER NOT NULL,
+    payload     TEXT NOT NULL
 );
 
 -- Indexes. Names use the idx_ prefix because stats.rs accounts index bytes
