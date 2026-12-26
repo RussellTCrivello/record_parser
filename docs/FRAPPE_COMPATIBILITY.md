@@ -8,8 +8,8 @@ Verified against a specific checkout of
 
 | | |
 |---|---|
-| Commit | `90bebc70f2351e321c163cc0c534d8bdb55d06cd` (2026-12-26, branch `arena/36ae063e-datavault`) |
-| App version (`CHANGELOG.md`) | `2.1.1` (2.1.0 added the reader; 2.1.1 pinned the contract to this project's DDL and made it read the organizer's audit tables) |
+| Commit | `efb5258b5b4e9a451fed0e4528e94ab080ee3380` (2026-12-26, branch `arena/36ae063e-datavault`) |
+| App version (`CHANGELOG.md`) | `2.1.2` (2.1.0 added the reader; 2.1.1 pinned the contract to this project's DDL and made it read the organizer's audit tables; 2.1.2 fixed a row-limited resume, named a locked artifact, and published `docs/DB_IMPORT_OPERATIONS.md`) |
 | Supported databases | MariaDB 11.8 / 11.4 / 10.11 · PostgreSQL 18 / 16 / 14 |
 | Supported databases: SQLite | **refused at installation** — but read as an import file |
 | DocTypes | `Datavault Entry` plus eight value DocTypes |
@@ -40,6 +40,11 @@ the reader itself — its column order, its integer `row_id`, its paged `row_id`
 its `row_to_import` projection (our mirror of it matches the app's on every
 sampled row), its read-only open, and a 200,074-row throughput run at
 **466,459 rows/s**.
+
+2.1.2 changes nothing about the file: no column, no marker, no validation. What it
+adds is an operator's guide upstream (`docs/DB_IMPORT_OPERATIONS.md`) and two
+messages that name the situation — a locked artifact is no longer called
+unreadable, and a row-limited job keeps its cap across resumes.
 
 2.1.1 adds the part an operator actually touches: the artifact names its own
 format (`format = frappe_import/1` in `organize_summary`), the app refuses a marker

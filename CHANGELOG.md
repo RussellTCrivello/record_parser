@@ -176,6 +176,44 @@
   the spreadsheet as fallback, and the browser page as removed rather than
   audited.
 
+### Changed (pinned to 2.1.2)
+
+- Upstream moved again while this branch was open, to `efb5258` (2.1.2), and the
+  drift check caught it — which is what it is for. **Nothing about the artifact
+  changed**: no column, no marker, no validation. 2.1.2 fixes a row-limited resume
+  (the cap belongs to the job, not to a session), names a locked artifact instead
+  of calling it unreadable, refuses pacing on a finished job, and publishes
+  `docs/DB_IMPORT_OPERATIONS.md`. The fixture is regenerated against it, the pin in
+  `docs/FRAPPE_COMPATIBILITY.md` is updated, and the runbook folds in the three
+  behaviours an operator meets: pause/cancel land at the next checkpoint,
+  `row_limit` survives a resume, and `is_stale` means a silent worker, not a
+  finished import.
+
+### Fixed (found by the first Windows run of the release)
+
+- **`cargo test` did not compile, and two end-to-end tests demanded the index the
+  artifact no longer has.** The release build was fine; the test target was not:
+  a second unit test still called `index_count(...)`, a closure that only exists
+  inside the first test, and `tests/regression_e2e.rs` asserted
+  `idx_frappe_import_source` in two places. All three now assert what the consumer
+  actually needs instead of an implementation detail: no `idx_%` index, the
+  `format = frappe_import/1` marker app 2.1.1 refuses to guess at, and the plan its
+  paged read depends on (`SEARCH … USING INTEGER PRIMARY KEY`, no temp b-tree, no
+  evidence besides). No behaviour change to the artifact.
+- **`verify_frappe_compat.py` died on Windows building its "missing column"
+  probe.** It used `ATTACH 'file:…?mode=ro'`, which only honours the URI where the
+  SQLite build enables URI filenames on that connection — Debian does, the Windows
+  build does not, so stage 17 aborted with `unable to open database`. The probe now
+  copies one row through ordinary read and write connections, which is portable and
+  tests the same thing: a column the reader selects but the artifact lacks arrives
+  as its own name. `REVISION = 10`.
+- The runbook's repository repair no longer asks for a hash to be typed between
+  angle brackets (PowerShell reads `<` as a redirection): the hash goes into a
+  variable first, and a staged deletion of a tracked file is repaired explicitly.
+- The runbook's troubleshooting table gained the messages 2.1.2 can produce
+  (`locked by another process`, `This import is still running`,
+  `This import has already finished`, `This import reached its row limit`).
+
 ### Fixed
 
 - **`datavault organize` and every organizer test failed on Windows with

@@ -33,7 +33,7 @@ import time
 
 # Bumped whenever the report changes: a pasted run can then be attributed to
 # the script that produced it, which is not otherwise possible.
-REVISION = 9
+REVISION = 10
 
 CHECKS = 0
 FAILURES: list[str] = []
