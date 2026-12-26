@@ -384,3 +384,74 @@ on PyPI (`static.rust-lang.org` and `crates.io` are unreachable). The
 substitute used here is a zero-warning `cargo check --offline --all-targets`
 plus a manual pass for common lints in `src/organize.rs`. Run
 `cargo clippy --all-targets` on a host with a full toolchain before release.
+
+## Addendum — 2026-12-26 (second pass): hardening of `datavault organize`
+
+Two defects were found by probing the shipped behaviour and then fixed; the
+whole feature was re-verified with mutation testing, a stricter lint pass, a
+release-mode suite, and a scale A/B against the previous commit.
+
+### Defects found and fixed
+
+1. **`[REDACTED]` could be imported as a password.** A vault scanned with
+   `--no-store-secrets` returns the placeholder `[REDACTED]` for sensitive
+   values, and the organizer wrote it into `frappe_import.password` — Frappe
+   would have created entries whose password is the literal string. Now a
+   withheld password makes the record an `import_skipped` row with reason
+   `password_not_stored` (the summary prints a hint to rescan with
+   `scan --force`), and a withheld non-password value is dropped and counted
+   as `rejected_value_redacted`.
+2. **A legitimate value containing `" | "` aborted the run.** A `debug_assert`
+   that guarded "no joined cells" fired on any password that itself contains
+   the export joiner (`password=aa | bb` → exit 101). The assertion is gone;
+   the organizer never joins values, so a single source value is preserved
+   verbatim (pinned by `cells_hold_one_source_value_even_when_it_contains_the_joiner`).
+
+Two robustness gaps were closed at the same time: replacing a transiently
+locked destination is now retried (eight attempts, mirroring `export`), a
+locked destination keeps the finished artifact and names it in the error
+instead of deleting it, and staging files left by an interrupted run are swept
+by the next successful run. Rows now stream into the staging database in
+batches of 10,000 instead of being accumulated in memory.
+
+### Verification results
+
+| Check | Command | Result |
+|---|---|---|
+| Build (debug/release) | `cargo build --offline`, `cargo build --offline --release` | Pass, 0 warnings |
+| Organizer unit tests | `cargo test --offline --bin datavault organize` | **16 passed** |
+| Full suite (debug) | `cargo test --offline` | **78 passed** (54 unit + 2 migration + 20 regression + 2 report) |
+| Full suite (release) | `cargo test --offline --release` | **78 passed** |
+| Strict lint proxy | `cargo check --all-targets` with `unused_qualifications`, `trivial_casts`, `trivial_numeric_casts`, `single_use_lifetimes`, `elided_lifetimes_in_paths`, `variant_size_differences`, `unused_import_braces` | 0 warnings in `src/organize.rs` and `tests/regression_e2e.rs` |
+| Type table | `type_table()` vs the Frappe app's `TYPE_FIELDS` | 56/56 identical, plus a round trip over **all 56 types** in both directions (derive and force/prune): `every_frappe_type_derives_and_prunes` |
+| Mutation testing (non-vacuity) | four deliberate regressions, each reverted | M1 import `[REDACTED]` → 1 unit + 1 e2e fail; M2 join multi-values → 5 unit + 2 e2e fail; M3 ignore `--max-expansions` → 1 unit + 1 e2e fail; M4 drop the staging file → 1 unit + 2 e2e fail |
+| Withheld passwords | e2e `organize_never_imports_a_withheld_password` (`--no-store-secrets` vault) | 0 rows, `password_not_stored=2`, hint printed, artifact free of `[REDACTED]` |
+| Vault unchanged | e2e `organize_leaves_the_vault_unchanged` | Table counts, record sums, meta and integrity identical before/after; artifact provenance matches the vault's stored paths and lines |
+| No values printed | e2e `organize_prints_no_values_under_any_flag` | Six flag variants (incl. `--extra-as-unknown`, `--type`, `--max-expansions`, `--dry-run`, `--quiet`) leak nothing; `--quiet` prints nothing; every `organize_summary` value is a count or fixed token; a filter matching nothing still yields a valid empty artifact |
+| Artifact health | e2e `organize_artifact_is_a_healthy_usable_database` | `PRAGMA integrity_check` = ok, no FK violations, `EXPLAIN QUERY PLAN` uses `idx_frappe_import_source`, skip reasons are a closed set, all three tables/columns exact |
+| Batching | unit `batched_writes_keep_every_row` (10,005 rows, crosses the batch boundary) | Every row written, `row_id` contiguous, skip rows preserved |
+
+### Scale and memory A/B (release build, 2-vCPU sandbox, 3.9 GiB RAM)
+
+Same vault, same corpus, artifact byte-identical in structure; peak RSS is
+`getrusage(RUSAGE_CHILDREN).ru_maxrss` of a fresh measurement process.
+
+| Vault | Previous commit `a872807` | This pass (streaming) |
+|---|---|---|
+| 200,000 records → 400,000 rows, 112 MB artifact | 8.39 s, 512 MiB peak | 8.64 s, 405 MiB peak |
+| 500,000 records → 1,000,000 rows, 275 MB artifact | 20.82 s, 1213 MiB peak | 20.38 s, 917 MiB peak |
+
+Peak memory now follows the vault read (`search::query_records`, mandated by
+the task) plus SQLite's page cache, not the number of output rows — the
+artifact row set no longer lives in RAM. A dry run of the 500,000-record vault
+takes 5.9 s for the 200,000-record one and writes nothing.
+
+### Blocked (unchanged)
+
+`cargo clippy` and `cargo fmt` remain unavailable in this sandbox: the pip
+toolchain ships `rustc`, `cargo`, and `rustdoc` only, and neither
+`clippy-driver` nor `rustfmt` is distributed on PyPI (`static.rust-lang.org`
+and `crates.io` are unreachable, and no `rustc-bin-clippy`/`clippy-bin` wheel
+exists). The substitute is the strict rustc lint set above plus a manual
+review; run `cargo clippy --all-targets` and `cargo fmt --check` on a host with
+a full toolchain before release.

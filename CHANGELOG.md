@@ -22,10 +22,22 @@
     run leaves an existing output file byte-identical; on Unix it is created
     owner-only (`0600`) because it holds plaintext passwords. `--dry-run`
     writes nothing. Values are never printed: counts and reasons only.
+  - Values the vault did not retain (`--no-store-secrets`, legacy hash-only
+    rows) are never imported: a withheld password becomes a
+    `password_not_stored` skip and withheld non-password values are counted as
+    `rejected_value_redacted`, so `[REDACTED]` can never become a credential.
+    The summary explains how to recover those records.
+  - Rows stream into the staging file in batches of 10,000, so peak memory no
+    longer grows with the output (measured on a 500,000-record vault: 917 MiB
+    instead of 1213 MiB peak, same wall time). Replacing a locked destination
+    is retried, a finished artifact is kept rather than destroyed, and staging
+    files from interrupted runs are swept by the next successful run.
   - `cargo test --bin datavault organize` covers the type table, value
-    normalization, expansion/capping, skip reasons, and atomic replacement;
-    `tests/regression_e2e.rs` adds four end-to-end tests (row/skip contract,
-    no values on stdout/stderr, atomic replacement, capping, dry run).
+    normalization, expansion/capping, skip reasons, redaction, batching and
+    atomic replacement (16 unit tests, including a round trip over all 56
+    types); `tests/regression_e2e.rs` adds eight end-to-end tests (row/skip
+    contract, no values on stdout/stderr under every flag, atomic replacement,
+    capping, dry run, withheld passwords, unchanged vault, artifact health).
 
 
 ## [2.0.0] — 2026-12-19

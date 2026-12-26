@@ -1145,6 +1145,11 @@ fn artifact_scalar(conn: &Connection, sql: &str, ps: &[&dyn rusqlite::ToSql]) ->
     scalar(conn, sql, ps)
 }
 
+/// Same as [`artifact_scalar`] with one bound parameter (no cast at the call site).
+fn artifact_scalar1(conn: &Connection, sql: &str, param: &dyn rusqlite::ToSql) -> i64 {
+    conn.query_row(sql, [param], |r| r.get(0)).unwrap()
+}
+
 fn artifact_text(conn: &Connection, sql: &str) -> String {
     conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
@@ -1283,21 +1288,21 @@ fn organize_prepares_frappe_import() {
         vec![ORG_EMAIL_A.to_string(), ORG_EMAIL_B.to_string()],
         "two emails must produce two separate rows"
     );
-    let shared: i64 = artifact_scalar(
+    let shared: i64 = scalar(
         &art,
         "SELECT COUNT(*) FROM frappe_import
          WHERE source_record_id = ?1 AND password = ?2 AND type = 'DOMAIN_EMAIL_PASSWORD'
            AND domain_name = ?3",
-        &[&two_email_record as &dyn rusqlite::ToSql, &ORG_PASSWORD, &ORG_DOMAIN],
+        &[&two_email_record, &ORG_PASSWORD, &ORG_DOMAIN],
     );
     assert_eq!(shared, 2, "both expanded rows carry the same password and type");
 
     // The no-password line is a skip with a reason, never a row.
     assert_eq!(
-        artifact_scalar(
+        artifact_scalar1(
             &art,
             "SELECT COUNT(*) FROM frappe_import WHERE source_record_id = ?1",
-            &[&no_password_record as &dyn rusqlite::ToSql]
+            &no_password_record
         ),
         0,
         "a record without a password must not produce a row"
@@ -1596,4 +1601,367 @@ fn organize_caps_expansions() {
         assert_eq!(row[5], ORG_PASSWORD);
         assert!(!row[2].is_empty() && !row[3].is_empty());
     }
+}
+
+/// A vault scanned with `--no-store-secrets` holds `[REDACTED]` instead of
+/// passwords.  The organizer must never import that placeholder as a
+/// credential: the record becomes a skip with reason `password_not_stored`,
+/// and the artifact contains no row at all.
+#[test]
+fn organize_never_imports_a_withheld_password() {
+    let tmp = TempDir::new("organizeredacted");
+    let corpus = tmp.sub("corpus");
+    fs::write(
+        corpus.join("a.log"),
+        format!(
+            "site={ORG_DOMAIN},email={ORG_EMAIL_A},password={ORG_PASSWORD}\n\
+             site={ORG_OTHER_DOMAIN},user={ORG_USERNAME},password={ORG_PASSWORD}\n"
+        ),
+    )
+    .unwrap();
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["--no-store-secrets", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "no-store scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let out_db = tmp.path().join("import.sqlite");
+    let (ok, stdout, stderr) = run_dv(&vault, &["organize", "--output", out_db.to_str().unwrap()]);
+    assert!(ok, "organize failed: {stdout}{stderr}");
+    assert!(
+        stdout.contains("password_not_stored=2"),
+        "both records must be reported as withheld: {stdout}"
+    );
+    assert!(
+        stdout.contains("no retained password") && stdout.contains("scan --force"),
+        "the summary must explain how to organize those records later: {stdout}"
+    );
+    for value in org_corpus_sensitive() {
+        assert!(!stdout.contains(value) && !stderr.contains(value), "no values in the summary");
+    }
+
+    let art = Connection::open(&out_db).unwrap();
+    assert_eq!(
+        artifact_scalar(&art, "SELECT COUNT(*) FROM frappe_import", &[]),
+        0,
+        "a withheld password must not become an imported credential"
+    );
+    assert_eq!(
+        artifact_scalar(
+            &art,
+            "SELECT COUNT(*) FROM frappe_import WHERE password LIKE '%REDACTED%'",
+            &[]
+        ),
+        0
+    );
+    let reasons: Vec<String> = {
+        let mut stmt = art.prepare("SELECT DISTINCT reason FROM import_skipped").unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(reasons, vec!["password_not_stored".to_string()]);
+    assert_eq!(
+        artifact_text(
+            &art,
+            "SELECT value FROM organize_summary WHERE key='skipped_password_not_stored'"
+        ),
+        "2"
+    );
+}
+
+/// Organizing is read-only for the vault: the table contents are identical
+/// before and after, the integrity check still passes, and the artifact's
+/// provenance points at the vault's own records.
+#[test]
+fn organize_leaves_the_vault_unchanged() {
+    let tmp = TempDir::new("organizevault");
+    let corpus = tmp.sub("corpus");
+    write_corpus(&corpus, 2, 2);
+    fs::write(
+        corpus.join("edge.log"),
+        format!(
+            "site={ORG_DOMAIN},email={ORG_EMAIL_A},email={ORG_EMAIL_B},password={ORG_PASSWORD}\n\
+             site=nopw.example,email={ORG_NO_PW_EMAIL}\n"
+        ),
+    )
+    .unwrap();
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["--keep-source-paths", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "vault-state scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let snapshot = |conn: &Connection| -> Vec<String> {
+        let mut parts = Vec::new();
+        for table in [
+            "record_index",
+            "source_files",
+            "field_dictionary",
+            "classification_dictionary",
+            "processing_jobs",
+            "meta",
+            "content_objects",
+        ] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap_or(-1);
+            parts.push(format!("{table}={n}"));
+        }
+        let sums: (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(id),0), COALESCE(SUM(line_no),0),
+                        COALESCE(SUM(category_mask),0), COALESCE(SUM(confidence),0)
+                 FROM record_index",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        parts.push(format!("sums={sums:?}"));
+        let mut meta: Vec<(String, String)> = {
+            let mut stmt = conn.prepare("SELECT key, value FROM meta ORDER BY key").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        meta.sort();
+        parts.push(format!("meta={meta:?}"));
+        parts
+    };
+
+    let vault_conn = db(&vault);
+    let before = snapshot(&vault_conn);
+
+    let out_db = tmp.path().join("import.sqlite");
+    let (ok, stdout, stderr) = run_dv(
+        &vault,
+        &["organize", "--output", out_db.to_str().unwrap(), "--max-expansions", "4"],
+    );
+    assert!(ok, "organize failed: {stdout}{stderr}");
+
+    let after = snapshot(&vault_conn);
+    assert_eq!(before, after, "organize must not modify the vault");
+    assert!(integrity_ok(&vault_conn), "vault integrity must survive organizing");
+
+    // Provenance: artifact record ids exist in the vault, and stored paths match.
+    let art = Connection::open(&out_db).unwrap();
+    let artifact_ids: Vec<i64> = {
+        let mut stmt =
+            art.prepare("SELECT DISTINCT source_record_id FROM frappe_import ORDER BY 1").unwrap();
+        stmt.query_map([], |r| r.get::<_, i64>(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    assert!(!artifact_ids.is_empty());
+    for id in &artifact_ids {
+        let exists: i64 = vault_conn
+            .query_row("SELECT COUNT(*) FROM record_index WHERE id = ?1", params![id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(exists, 1, "artifact row must point at a real vault record");
+    }
+    // Each artifact row carries the vault's own stored path and line for that
+    // record (vaults scanned without --keep-source-paths store keyed ids).
+    for id in &artifact_ids {
+        let stored: String = vault_conn
+            .query_row(
+                "SELECT s.path FROM record_index r JOIN source_files s ON s.id = r.source_id
+                 WHERE r.id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let lines: Vec<(String, i64)> = {
+            let mut stmt = art
+                .prepare(
+                    "SELECT DISTINCT source_path, source_line FROM frappe_import
+                     WHERE source_record_id = ?1",
+                )
+                .unwrap();
+            stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(lines.len(), 1, "one vault record keeps one provenance row set");
+        assert_eq!(lines[0].0, stored, "artifact path must be the vault's stored path");
+        let vault_line: i64 = vault_conn
+            .query_row("SELECT line_no FROM record_index WHERE id = ?1", params![id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lines[0].1, vault_line, "artifact line must be the vault's line");
+    }
+}
+
+/// The command prints counts and reasons under every flag combination — never
+/// a corpus value — and `--quiet` prints nothing at all.
+#[test]
+fn organize_prints_no_values_under_any_flag() {
+    let tmp = TempDir::new("organizequiet");
+    let corpus = tmp.sub("corpus");
+    fs::write(
+        corpus.join("a.log"),
+        format!(
+            "site={ORG_DOMAIN},email={ORG_EMAIL_A},email={ORG_EMAIL_B},\
+             user={ORG_USERNAME},password={ORG_PASSWORD},phone={ORG_PHONE}\n"
+        ),
+    )
+    .unwrap();
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "quiet scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let out_db = tmp.path().join("flags.sqlite");
+    let out = out_db.to_str().unwrap();
+    let variants: [&[&str]; 6] = [
+        &["--extra-as-unknown"],
+        &["--type", "EMAIL_PASSWORD"],
+        &["--max-expansions", "1"],
+        &["--record-limit", "1"],
+        &["--dry-run"],
+        &["--quiet"],
+    ];
+    for extra in variants {
+        let mut args = vec!["organize", "--output", out];
+        args.extend_from_slice(extra);
+        let (ok, stdout, stderr) = run_dv(&vault, &args);
+        assert!(ok, "organize {extra:?} failed: {stdout}{stderr}");
+        for value in org_corpus_sensitive() {
+            assert!(
+                !stdout.contains(value) && !stderr.contains(value),
+                "organize {extra:?} leaked {value}: stdout={stdout} stderr={stderr}"
+            );
+        }
+        if extra == &["--quiet"] {
+            assert!(stdout.trim().is_empty(), "--quiet must print nothing: {stdout}");
+        }
+    }
+
+    // Every summary value is a count or a fixed token, never source text.
+    let art = Connection::open(&out_db).unwrap();
+    let mut stmt = art.prepare("SELECT key, value FROM organize_summary").unwrap();
+    let pairs: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(!pairs.is_empty());
+    for (key, value) in &pairs {
+        let known_token = value == "frappe_import/1"
+            || value.chars().all(|c| c.is_ascii_digit())
+            || (key == "type" && (value.is_empty() || value.chars().all(|c| c.is_ascii_uppercase() || c == '_')));
+        assert!(known_token, "summary {key}={value} must be a count or fixed token");
+    }
+
+    // A filter that matches nothing still yields a valid, empty artifact.
+    let empty_db = tmp.path().join("empty.sqlite");
+    let (ok, stdout, stderr) = run_dv(
+        &vault,
+        &[
+            "organize",
+            "--output",
+            empty_db.to_str().unwrap(),
+            "--classification",
+            "NO_SUCH_CLASSIFICATION",
+        ],
+    );
+    assert!(ok, "empty organize failed: {stdout}{stderr}");
+    let empty = Connection::open(&empty_db).unwrap();
+    assert_eq!(artifact_scalar(&empty, "SELECT COUNT(*) FROM frappe_import", &[]), 0);
+    assert_eq!(artifact_scalar(&empty, "SELECT COUNT(*) FROM import_skipped", &[]), 0);
+    let integrity: String =
+        empty.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(integrity, "ok");
+    assert_eq!(
+        artifact_text(&empty, "SELECT value FROM organize_summary WHERE key='records_read'"),
+        "0"
+    );
+}
+
+/// The artifact is a well-formed database whose index is usable, and every
+/// skip reason is one the Frappe side understands.
+#[test]
+fn organize_artifact_is_a_healthy_usable_database() {
+    let tmp = TempDir::new("organizehealth");
+    let corpus = tmp.sub("corpus");
+    write_corpus(&corpus, 1, 2);
+    fs::write(
+        corpus.join("edge.log"),
+        format!(
+            "site={ORG_DOMAIN},email={ORG_EMAIL_A},email={ORG_EMAIL_B},password={ORG_PASSWORD}\n\
+             site=nopw.example,email={ORG_NO_PW_EMAIL}\n\
+             site=onlypass.example,password={ORG_PASSWORD}\n"
+        ),
+    )
+    .unwrap();
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "health scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let out_db = tmp.path().join("health.sqlite");
+    let (ok, stdout, stderr) = run_dv(&vault, &["organize", "--output", out_db.to_str().unwrap()]);
+    assert!(ok, "organize failed: {stdout}{stderr}");
+
+    let art = Connection::open(&out_db).unwrap();
+    let integrity: String = art.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(integrity, "ok");
+    let fk: i64 = art
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+        .unwrap_or(0);
+    assert_eq!(fk, 0);
+
+    // The provenance index is present and actually chosen for the lookup the
+    // Frappe side makes when reporting an import error.
+    let mut stmt = art
+        .prepare("EXPLAIN QUERY PLAN SELECT row_id FROM frappe_import WHERE source_record_id = 1")
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(
+        plan.iter().any(|line| line.contains("idx_frappe_import_source")),
+        "the source index must be used: {plan:?}"
+    );
+
+    // Skip reasons form a closed set.
+    let mut stmt = art.prepare("SELECT DISTINCT reason FROM import_skipped").unwrap();
+    let reasons: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(!reasons.is_empty(), "the corpus must exercise skip reasons");
+    for reason in &reasons {
+        assert!(
+            ["missing_password", "missing_identifier", "password_not_stored"].contains(&reason.as_str()),
+            "unexpected skip reason: {reason}"
+        );
+    }
+
+    // All three tables exist with the documented columns.
+    let tables: Vec<String> = {
+        let mut stmt = art
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    assert_eq!(tables, vec!["frappe_import", "import_skipped", "organize_summary"]);
+    let skip_columns: Vec<String> = {
+        let mut stmt = art
+            .prepare("SELECT name FROM pragma_table_info('import_skipped') ORDER BY cid")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    assert_eq!(skip_columns, vec!["skip_id", "source_record_id", "reason"]);
+    let summary_columns: Vec<String> = {
+        let mut stmt = art
+            .prepare("SELECT name FROM pragma_table_info('organize_summary') ORDER BY cid")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    assert_eq!(summary_columns, vec!["key", "value"]);
 }
