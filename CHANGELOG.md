@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### Added (the operator's path, and upstream 2.1.1)
+
+- **`docs/RUNBOOK_WINDOWS_TO_DEBIAN.md`** — the whole job as one sequence:
+  repair the checkout, build and test on Windows, scan the corpus, write the
+  artifact, verify it locally, copy it with a checksum, fix ownership on the
+  server, preflight it with `artifact_summary`, dry-run a sample, import in the
+  background, watch/pace/pause/resume, confirm the row counts, delete the file.
+  It also covers the fallback for sites older than 2.1.0 and a troubleshooting
+  table keyed on the exact message each failure produces.
+- **Upstream 2.1.1 (`90bebc7`) is now what the audit is pinned to.** It reads the
+  organizer's audit tables and refuses a `frappe_import` format marker it does not
+  know, so this round asserts both: our `organize_summary` names
+  `format = frappe_import/1`, every key the reader reports is present, the skip
+  counts equal the rows in `import_skipped`, every reason is one the reader knows,
+  and a bogus marker (`frappe_import/999`) is refused by the app's own matcher.
+  With `--upstream` the audit now also runs the app's **own**
+  `artifact_summary()` — the *Check artifact* preflight — over the file in a child
+  interpreter and compares its answer with what the audit computed; on the
+  200,074-row corpus the two agree exactly.
+- **The generator now writes the summary the organizer writes.** It used to emit a
+  one-key stand-in (`rows`), so the offline audit tested less than the real file
+  carried: the format marker in particular was invisible to it. It now writes all
+  19 keys (format, the counts, `max_expansions`, the per-reason skip and reject
+  counts) and two skip rows instead of one.
+- `tools/frappe_parity.py` captures the 2.1.1 names as well (`summary_table`,
+  `format_key`, `artifact_format`, `skipped_table`, `skipped_reasons`) and
+  evaluates constant arithmetic, so `JOB_TIMEOUT_SECONDS = 2 * 60 * 60` is
+  recorded as `7200` instead of being dropped.
+
 ### Added (verified compatibility with the consuming app)
 
 - **The app now reads this artifact directly, and that path is verified.**
@@ -138,10 +167,11 @@
   `PRAGMA page_size=16384` before the first table and creates no index; the
   `finish()` docs and the unit test state both, and a reader who wants the index
   back has the numbers above to weigh it.
-- **Pinned to upstream 2.1.0.** `tests/fixtures/frappe_import_contract.json` was
-  regenerated against `26d2aee`: the value rules and 56 types are byte-identical
-  to 2.0.0's (the drift check proves it), and the fixture now also carries the
-  `db_import` block. `docs/FRAPPE_COMPATIBILITY.md` is rewritten around the direct
+- **Pinned to upstream.** `tests/fixtures/frappe_import_contract.json` was
+  regenerated against `26d2aee` (2.1.0) and again against `90bebc7` (2.1.1): the
+  value rules and 56 types stay byte-identical to 2.0.0's (the drift check proves
+  it), and the fixture carries the `db_import` block, now including the format
+  marker and the audit-table names. `docs/FRAPPE_COMPATIBILITY.md` is rewritten around the direct
   reader: what the artifact is for, the measured import speed and the knobs,
   the spreadsheet as fallback, and the browser page as removed rather than
   audited.

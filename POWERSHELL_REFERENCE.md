@@ -286,6 +286,8 @@ size and the row count — 400,000 records peak at 158 MiB. Rows stream into a
 staging file (batched) and the destination is replaced only after the artifact
 is complete and fsynced. On Unix the
 artifact is created owner-only (`0600`) because it holds plaintext passwords.
+The step-by-step path from this command to rows on a Debian server is
+[docs/RUNBOOK_WINDOWS_TO_DEBIAN.md](docs/RUNBOOK_WINDOWS_TO_DEBIAN.md).
 The file is what the Frappe `Datavault` app (2.1.0+) imports directly:
 `bench --site <site> execute datavault.db_import.import_database --kwargs
 "{'source_path': '<path>', 'import_type': 'insert', 'batch_size': 5000}"`.

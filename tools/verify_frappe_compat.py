@@ -58,6 +58,7 @@ import json
 import re
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -407,7 +408,35 @@ def make_sample_artifact(
             "INSERT INTO import_skipped (source_record_id, reason) VALUES (1,'missing_password')"
         )
         connection.execute(
-            "INSERT INTO organize_summary (key, value) VALUES ('rows', ?)", (str(len(rows)),)
+            "INSERT INTO import_skipped (source_record_id, reason) VALUES (2,'missing_identifier')"
+        )
+        # The organizer's own audit table, key for key: `src/organize.rs`'s
+        # `summary_rows` writes these, and 2.1.1 reads `format` from here and
+        # refuses a marker it does not know.  A sample without the marker would
+        # test less than the real file does.
+        summary = [
+            ("format", "frappe_import/1"),
+            ("dry_run", "0"),
+            ("records_read", str(len(rows) + 2)),
+            ("records_organized", str(len(rows))),
+            ("records_skipped", "2"),
+            ("rows_written", str(len(rows))),
+            ("rows_planned", str(len(rows))),
+            ("rows_capped", "0"),
+            ("records_capped", "0"),
+            ("values_pruned", "0"),
+            ("record_limit_reached", "0"),
+            ("max_expansions", "32"),
+            ("type", ""),
+            ("extra_as_unknown", "0"),
+            ("skipped_missing_password", "1"),
+            ("skipped_missing_identifier", "1"),
+            ("rejected_too_long", "0"),
+            ("rejected_unstorable", "0"),
+            ("rejected_invalid_ip", "0"),
+        ]
+        connection.executemany(
+            "INSERT INTO organize_summary (key, value) VALUES (?, ?)", summary
         )
         connection.commit()
     finally:
@@ -967,6 +996,143 @@ def _stream_like_the_app(
         connection.close()
 
 
+def _read_summary(path: Path) -> dict[str, Any]:
+    """Return the organizer's own audit key/values, as the app reads them."""
+
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        names = {
+            str(row[0]).casefold()
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if "organize_summary" not in names:
+            return {}
+        return {
+            str(key): str(value)
+            for key, value in connection.execute("SELECT key, value FROM organize_summary")
+        }
+    finally:
+        connection.close()
+
+
+def _read_skipped(path: Path) -> dict[str, int]:
+    """Return how many records could not become a row, by reason."""
+
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        names = {
+            str(row[0]).casefold()
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if "import_skipped" not in names:
+            return {}
+        return {
+            str(reason): int(count)
+            for reason, count in connection.execute(
+                "SELECT reason, COUNT(*) FROM import_skipped GROUP BY reason"
+            )
+        }
+    finally:
+        connection.close()
+
+
+#: Runs the app's own read-only preflight.  `datavault.db_import` imports Frappe
+#: and touches no DocType on this path, so a stub module is enough; doing it in a
+#: child process keeps this audit's interpreter free of it.
+_APP_PREFLIGHT = """
+import json, sys, types
+
+frappe = types.ModuleType("frappe")
+
+
+class ValidationError(Exception):
+    pass
+
+
+class PermissionError(Exception):
+    pass
+
+
+class _ArtifactError(Exception):
+    pass
+
+
+def throw(message, exc=None, **kwargs):
+    raise (exc or Exception)(message)
+
+
+frappe.throw = throw
+frappe.whitelist = lambda *a, **k: (lambda fn: fn)
+frappe._dict = dict
+frappe.ValidationError = ValidationError
+frappe.PermissionError = PermissionError
+frappe.session = types.SimpleNamespace(user="Administrator")
+frappe.logger = lambda *a, **k: types.SimpleNamespace(
+    warning=lambda *a, **k: None, info=lambda *a, **k: None, error=lambda *a, **k: None
+)
+frappe.generate_hash = lambda length=16: "stub"
+frappe.enqueue = lambda *a, **k: None
+frappe.get_meta = lambda doctype: types.SimpleNamespace(allow_import=True)
+frappe.has_permission = lambda *a, **k: True
+frappe.build_match_conditions = lambda *a, **k: ""
+
+
+class _Cache(dict):
+    def get_value(self, key, **kwargs):
+        return self.get(key)
+
+    def set_value(self, key, value):
+        self[key] = value
+
+    def delete_value(self, key):
+        self.pop(key, None)
+
+
+frappe.cache = lambda: _Cache()
+frappe.local = types.SimpleNamespace(site="audit", lang="en")
+utils = types.ModuleType("frappe.utils")
+utils.now = lambda: "2026-01-01 00:00:00"
+frappe.utils = utils
+sys.modules["frappe"] = frappe
+sys.modules["frappe.utils"] = utils
+
+from datavault import db_import
+
+print(json.dumps(db_import.artifact_summary(sys.argv[1])))
+"""
+
+
+def _app_artifact_summary(checkout: Path, path: Path) -> tuple[dict[str, Any] | None, str]:
+    """Run the app's own `artifact_summary()` over the artifact.
+
+    Returns `(summary, "")` on success, `(None, error)` when the checkout does not
+    provide a usable reader (an app older than 2.1.1 has no summary table code).
+    """
+
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(checkout)
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", _APP_PREFLIGHT, str(path)],
+            capture_output=True,
+            text=True,
+            cwd=str(checkout),
+            env=environment,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    if completed.returncode != 0:
+        return None, (completed.stderr or completed.stdout).strip()
+    for line in reversed(completed.stdout.strip().splitlines()):
+        if line.startswith("{"):
+            try:
+                return json.loads(line), ""
+            except json.JSONDecodeError as exc:
+                return None, f"unreadable summary: {exc}"
+    return None, "no JSON on stdout"
+
+
 def section_import(
     report: Report,
     contract: Mapping[str, Any],
@@ -1207,6 +1373,94 @@ def section_import(
             f"{total} rows; use --rows 200000 with --make-sample",
         )
 
+    # --- 2.1.1: the artifact names its own format, and the app reads the
+    # organizer's audit tables before it imports anything.
+    summary = _read_summary(path)
+    expected_format = str(db.get("artifact_format") or "")
+    if expected_format:
+        report.equal(
+            summary.get(db.get("format_key") or "format"),
+            expected_format,
+            "our organize_summary names the format the reader expects",
+        )
+    # Negative control: the check above has teeth only if an unknown marker is
+    # actually refused, so the reader's own matcher is asked about a bogus one.
+    probe_marker = "frappe_import/999"
+    module = _contract_module(app)
+    refused_marker = (
+        module.unsupported_format(probe_marker)
+        if module is not None
+        else (probe_marker if probe_marker.casefold() != expected_format.casefold() else "")
+    )
+    report.equal(
+        refused_marker,
+        probe_marker,
+        "a format marker the reader does not know would be refused",
+    )
+
+    documented = {
+        "format",
+        "records_read",
+        "records_organized",
+        "records_skipped",
+        "rows_written",
+        "max_expansions",
+    }
+    report.equal(
+        sorted(key for key in documented if key not in summary),
+        [],
+        "our summary carries every key the reader reports",
+    )
+    closed_set = {str(reason) for reason in db.get("skipped_reasons") or []}
+    skipped = _read_skipped(path)
+    if closed_set:
+        report.equal(
+            sorted(set(skipped) - closed_set),
+            [],
+            "every skip reason is one the reader knows",
+        )
+        report.equal(
+            sum(skipped.values()),
+            int(summary.get("skipped_missing_password", 0))
+            + int(summary.get("skipped_missing_identifier", 0)),
+            "the summary's skip counts equal the rows in import_skipped",
+        )
+
+    if app is not None and expected_format:
+        # The reader's own preflight ("Check artifact" in the Desk page), run
+        # against our file in a separate interpreter: it needs Frappe, so it is
+        # given a stub rather than polluting this process.
+        described, error = _app_artifact_summary(app.path, path)
+        if described is None:
+            report.check(False, "the app's artifact_summary() reads our file", error[:300])
+        else:
+            report.equal(
+                {
+                    "rows": described.get("rows"),
+                    "first_row_id": described.get("first_row_id"),
+                    "last_row_id": described.get("last_row_id"),
+                    "format": described.get("format"),
+                    "columns": described.get("columns"),
+                    "value_columns": described.get("value_columns"),
+                    "skipped": described.get("skipped", {}).get("reasons"),
+                },
+                {
+                    "rows": total,
+                    "first_row_id": 1,
+                    "last_row_id": total,
+                    "format": expected_format,
+                    "columns": list(columns),
+                    "value_columns": list(db.get("value_columns") or []),
+                    "skipped": skipped,
+                },
+                "the app's artifact_summary() agrees with our own reading",
+            )
+            report.check(
+                described.get("summary", {}).get("rows_written") is not None,
+                "the app reports our organizer's summary back to the operator",
+                str(described.get("summary", {}).get("rows_written")),
+            )
+
     # The tuning knobs worth telling an operator about.
     tuning = db.get("tuning") or {}
     report.check(
@@ -1214,11 +1468,18 @@ def section_import(
         "the app exposes a larger batch than its default",
         f"default {tuning.get('DEFAULT_BATCH_SIZE')}, max {tuning.get('MAX_BATCH_SIZE')}",
     )
+    report.check(
+        tuning.get("JOB_TIMEOUT_SECONDS", 0) >= 600,
+        "a background import gets a long timeout, so huge loads want a resume point",
+        f"{tuning.get('JOB_TIMEOUT_SECONDS')} s",
+    )
 
 
-def _app_row_to_import(app: App, row: Mapping[str, Any]) -> dict[str, str] | None:
-    """The app's own `row_to_import`, when the checkout provides it."""
+def _contract_module(app: App | None):
+    """The app's own `db_import_contract` module, when the checkout provides it."""
 
+    if app is None:
+        return None
     module = sys.modules.get("datavault.db_import_contract")
     if module is None:
         contract_path = app.path / "datavault" / "db_import_contract.py"
@@ -1236,6 +1497,15 @@ def _app_row_to_import(app: App, row: Mapping[str, Any]) -> dict[str, str] | Non
                 spec.loader.exec_module(module)
             except Exception:  # noqa: BLE001 - a missing reader is not a failure
                 return None
+    return module
+
+
+def _app_row_to_import(app: App, row: Mapping[str, Any]) -> dict[str, str] | None:
+    """The app's own `row_to_import`, when the checkout provides it."""
+
+    module = _contract_module(app)
+    if module is None:
+        return None
     try:
         return module.row_to_import(row)
     except Exception:  # noqa: BLE001

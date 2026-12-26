@@ -2,11 +2,11 @@
   "generated_by": "tools/frappe_parity.py",
   "note": "Derived from the named upstream checkout by executing its own datavault_config.py, import_utils.py and export_utils.py and by reading its DocType JSON. Do not edit by hand.",
   "upstream": {
-    "version": "2.1.0",
-    "commit": "26d2aeef165df034a989a3c2337c2dbe4927d14e",
+    "version": "2.1.1",
+    "commit": "90bebc70f2351e321c163cc0c534d8bdb55d06cd",
     "commit_date": "2026-12-26",
-    "commit_subject": "Merge pull request #10 from josuecano22222-rgb/main",
-    "config": "/tmp/dv_branch/datavault/datavault_config.py",
+    "commit_subject": "Bump to 2.1.1",
+    "config": "/tmp/dv/datavault/datavault_config.py",
     "app": "datavault"
   },
   "primary_doctype": "Datavault Entry",
@@ -1166,6 +1166,14 @@
     ],
     "entry_id_column": "entry_id",
     "entry_id_fieldname": "entry_name",
+    "summary_table": "organize_summary",
+    "format_key": "format",
+    "artifact_format": "frappe_import/1",
+    "skipped_table": "import_skipped",
+    "skipped_reasons": [
+      "missing_password",
+      "missing_identifier"
+    ],
     "tuning": {
       "DEFAULT_BATCH_SIZE": 500,
       "MAX_BATCH_SIZE": 5000,
@@ -1173,6 +1181,8 @@
       "MAX_REPORTED_ROWS": 200,
       "MAX_RETRY_ROWS": 900,
       "MAX_JOB_HISTORY": 20,
+      "STATUS_TTL_SECONDS": 86400,
+      "JOB_TIMEOUT_SECONDS": 7200,
       "STALE_AFTER_SECONDS": 180,
       "CHECKPOINT_ROWS": 100,
       "PACING_SLICE_SECONDS": 0.25,

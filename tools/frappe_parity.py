@@ -250,8 +250,47 @@ def _literal_assignments(path: Path) -> dict[str, object]:
         try:
             found[target.id] = ast.literal_eval(value)
         except (ValueError, SyntaxError):
+            # `JOB_TIMEOUT_SECONDS = 2 * 60 * 60` is constant arithmetic, not a
+            # literal; evaluating numbers only keeps this exact and safe.
+            constant = _constant_number(value)
+            if constant is not None:
+                found[target.id] = constant
             continue
     return found
+
+
+def _constant_number(node) -> int | float | None:
+    """Evaluate constant arithmetic on numbers, or return None."""
+
+    import ast
+    import operator
+
+    operations = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+    }
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _constant_number(node.operand)
+        if inner is None:
+            return None
+        return inner if isinstance(node.op, ast.UAdd) else -inner
+    if isinstance(node, ast.BinOp) and type(node.op) in operations:
+        left = _constant_number(node.left)
+        right = _constant_number(node.right)
+        if left is None or right is None:
+            return None
+        try:
+            return operations[type(node.op)](left, right)
+        except ZeroDivisionError:
+            return None
+    return None
 
 
 def _repo_metadata(repo: Path | None) -> dict[str, object]:
@@ -373,6 +412,14 @@ def _db_import_contract(config_dir: Path, import_utils) -> dict[str, object]:
         "provenance_columns": list(module.PROVENANCE_COLUMNS),
         "entry_id_column": module.ENTRY_ID_COLUMN,
         "entry_id_fieldname": module.ENTRY_ID_FIELDNAME,
+        # 2.1.1: the artifact names its own format in the organizer's summary
+        # table, and the app refuses a marker it does not know.  It also reads
+        # the organizer's audit tables when they are present.
+        "summary_table": getattr(module, "SUMMARY_TABLE", ""),
+        "format_key": getattr(module, "FORMAT_KEY", ""),
+        "artifact_format": getattr(module, "ARTIFACT_FORMAT", ""),
+        "skipped_table": getattr(module, "SKIPPED_TABLE", ""),
+        "skipped_reasons": list(getattr(module, "SKIPPED_REASONS", ())),
         "tuning": tuning,
         # `_IMPORT_TYPES` maps aliases to these three labels; the labels
         # themselves are literals, the mapping is not.
