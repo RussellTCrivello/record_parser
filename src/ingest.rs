@@ -1542,6 +1542,10 @@ pub fn run_scan(vault: &crate::db::Vault, cfg: &ScanConfig) -> Result<ScanSummar
             job_id, final_state, files.len(), files_done, records, new_content, retries
         ));
         db::checkpoint(&guard)?;
+        // Bounded bookkeeping: a scan is the one command that adds a job row on
+        // every run, so it is also the right place to fold old history away.
+        // Guarded by a cheap count, so an ordinary scan writes nothing here.
+        crate::db::prune_bookkeeping_if_large(&guard)?;
         final_state == 5
     };
 

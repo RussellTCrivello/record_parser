@@ -28,6 +28,27 @@ The executable is `datavault` on Linux and `datavault.exe` on Windows.
 
 No credential validation, authentication, network upload, or external recognition service is performed.
 
+## Performance and storage
+
+`tools/bench.py` measures what the project used to only assert: command latency,
+scan throughput, the size of the vault and of every artifact, and whether a
+read-only command touched the vault at all. It takes a deterministic corpus, runs
+each command several times, and can diff a run against a saved baseline:
+
+```powershell
+cargo build --release
+python .\tools\bench.py --records 200000 --runs 5 --save before.json
+python .\tools\bench.py --records 200000 --runs 5 --baseline before.json
+```
+
+`docs/PERFORMANCE.md` records what that measurement found and what was done about
+it: opening a vault no longer runs a schema migration for every command (so
+`search`, `stats`, `report`, `export`, `verify` and `jobs` are side-effect free
+and no longer queue behind a write lock), the append-only job/error/statistics
+tables are bounded by `job_retention`/`stats_retention` instead of growing
+forever, and `search --status error` now has a partial index instead of scanning
+every record.
+
 ## Build
 
 ### Linux

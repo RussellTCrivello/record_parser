@@ -2,6 +2,47 @@
 
 ## [Unreleased]
 
+### Changed (CLI cost and storage growth)
+
+- **A read-only command no longer writes the vault.** `db::init_schema` ran nine
+  `CREATE INDEX IF NOT EXISTS` statements and four `INSERT OR IGNORE`s on *every*
+  `Vault::open`, including `search`, `stats`, `report`, `export`, `verify` and
+  `jobs`. None of them changed anything on a current vault, but each opened a
+  write transaction: concurrent readers serialised on the write lock and a read
+  could leave WAL frames behind. `db::schema_is_current` now answers "is anything
+  missing?" in two queries and `init_schema` returns immediately when it is not.
+  Battery stage 16 snapshots every vault file, runs those five commands, and
+  fails if one changed, appeared or vanished — so the property is now guarded,
+  not just believed.
+- **The bookkeeping tables are bounded.** `processing_jobs`,
+  `processing_errors` and `storage_statistics` are append-only and nothing ever
+  deleted from them, so `jobs`, `report` and `stats` grew slower with every scan
+  and every `stats --persist`. `db::prune_bookkeeping` keeps the newest
+  `job_retention` (200) finished jobs with their errors and the newest
+  `stats_retention` (500) statistics rows; unfinished jobs are never pruned.
+  `optimize` applies it and prints the counts; the end of a scan applies it only
+  after the table passes twice the retention, so an ordinary scan pays one
+  `COUNT(*)`.
+- **`search --status error` has an access path.** New partial index
+  `idx_ri_status ON record_index(id) WHERE status <> 0`: it indexes only failing
+  rows, so a healthy vault stores almost nothing for it while a vault with errors
+  finds them without walking `record_index`. Created with the other record
+  indexes and dropped/rebuilt alongside them during a bulk load.
+- `migrations/004_compact_columns.sql` carries the same partial index, so a
+  freshly created vault and a migrated one have the identical index set.
+
+### Added
+
+- `tools/bench.py` — the measurement the project was missing: a deterministic
+  corpus (six structures, every delimiter, noise, duplicates), per-command
+  latency (min and median over repeated runs), throughput, vault/artifact/export
+  sizes, a read-only purity assertion, `--save`/`--baseline` comparison with
+  percentage deltas, and `--json`. stdlib only, no shell, Windows-safe.
+- `docs/PERFORMANCE.md` — the audit behind the changes: what every invocation
+  cost, which tables grew forever, the index-coverage table query by query, what
+  was deliberately not done (category join table, FTS5, materialised duplicate
+  groups, a read-only open flag) and why, plus how to measure.
+
 ### Added (browser build)
 
 - `web/CredExtract_Pro_2.1.0.html` — the browser engine repaired to full
