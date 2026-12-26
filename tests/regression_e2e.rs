@@ -2368,8 +2368,12 @@ fn extract_valid_only_filters_and_counts() {
     let lines = read_lines(&out);
     assert_eq!(lines.len(), 1, "{lines:#?}");
     assert_eq!(json_field(&lines[0], "password"), Some("hunter2"));
-    assert!(stdout.contains("filtered=2"), "filtered records are counted: {stdout}");
+    // The prose line is not a record at all (it is rejected with a reason); the
+    // ambiguous one is a record but needs review, so `--valid-only` drops it.
+    assert!(stdout.contains("filtered=1"), "filtered records are counted: {stdout}");
+    assert!(stdout.contains("rejected=1"), "{stdout}");
     assert!(stdout.contains("records=1"), "{stdout}");
+    assert!(stdout.contains("rejects: no_fields=1"), "{stdout}");
 }
 
 /// `--record-limit` stops early without producing a partial last line, and a
@@ -2397,9 +2401,9 @@ fn extract_limits_and_truncation_are_disclosed() {
     assert_eq!(read_lines(&out).len(), 3);
 
     let long = tmp.path().join("long.txt");
-    let mut huge = String::from("https://example.com/");
+    let mut huge = String::from("user@example.com:");
     huge.push_str(&"a".repeat(5000));
-    huge.push_str("|user@example.com|pw\n");
+    huge.push('\n');
     fs::write(&long, &huge).unwrap();
     let out_long = tmp.path().join("long.jsonl");
     let (ok, stdout, stderr) = run_extract(&[
@@ -2419,6 +2423,10 @@ fn extract_limits_and_truncation_are_disclosed() {
         lines[0]
     );
     assert!(stdout.contains("line_truncated=1"), "{stdout}");
+    assert!(stdout.contains("truncated: 1"), "the count is reported: {stdout}");
+    // The record keeps what was read, and nothing pretends the line was whole.
+    let password = json_field(&lines[0], "password").unwrap();
+    assert_eq!(password.len(), 4096 - "user@example.com:".len(), "cut at the byte cap");
 }
 
 /// Duplicate analysis flags without merging: three levels, three records kept.
@@ -2488,4 +2496,195 @@ fn extract_reports_missing_input_and_leaves_no_staging_files() {
         .filter(|name| name.contains(".tmp"))
         .collect();
     assert!(leftovers.is_empty(), "staging files left behind: {leftovers:?}");
+}
+
+/// Lines that are not records are separated, not stored and not lost.
+#[test]
+fn extract_separates_non_records_into_a_rejects_artifact() {
+    let tmp = TempDir::new("extractrejects");
+    let input = tmp.path().join("mixed.txt");
+    fs::write(
+        &input,
+        "user@example.com:hunter2\n\
+         just some prose about nothing\n\
+         # a comment line\n\
+         lone@example.com\n\
+         https://example.com/only-a-url\n\
+         10.0.0.1, 10.0.0.2\n\
+         https://portal.example.org/x|jdoe|pw\n",
+    )
+    .unwrap();
+    let out = tmp.path().join("records.jsonl");
+    let (ok, stdout, stderr) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ]);
+    assert!(ok, "extract failed: {stdout}{stderr}");
+
+    let records = read_lines(&out);
+    assert_eq!(records.len(), 2, "only real records: {records:#?}");
+    assert!(stdout.contains("records=2"), "{stdout}");
+    assert!(stdout.contains("rejected=5"), "{stdout}");
+    assert!(stdout.contains("rejects: no_fields="), "{stdout}");
+    assert!(stdout.contains("no_password="), "{stdout}");
+    assert!(stdout.contains("url_only="), "{stdout}");
+
+    // The default rejects path sits beside the artifact, and every line is
+    // there with its reason and its exact text.
+    let rejects_path = tmp.path().join("records.rejects.jsonl");
+    let rejects = read_lines(&rejects_path);
+    assert_eq!(rejects.len(), 5, "{rejects:#?}");
+    let mut reasons: Vec<&str> = rejects
+        .iter()
+        .map(|line| json_field(line, "reason").unwrap())
+        .collect();
+    reasons.sort_unstable();
+    assert_eq!(reasons, vec!["no_fields", "no_fields", "no_fields", "no_password", "url_only"]);
+    assert_eq!(stdout.contains("no_fields=3"), true, "{stdout}");
+    assert!(rejects.iter().any(|line| json_field(line, "raw_record") == Some("lone@example.com")));
+    assert!(rejects
+        .iter()
+        .any(|line| json_field(line, "raw_record") == Some("just some prose about nothing")));
+    assert!(stdout.contains("rejects:") && stdout.contains("verified=ok"), "{stdout}");
+
+    // `--rejects-output` relocates it; `--no-rejects` keeps only the counts.
+    let elsewhere = tmp.path().join("elsewhere.jsonl");
+    let (ok, stdout, _) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--rejects-output",
+        elsewhere.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert!(ok);
+    assert!(stdout.is_empty(), "--quiet prints no summary");
+    assert_eq!(read_lines(&elsewhere).len(), 5);
+    let (ok, stdout, _) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--no-rejects",
+    ]);
+    assert!(ok);
+    assert!(stdout.contains("rejected=5"), "{stdout}");
+    assert!(!tmp.path().join("records2.rejects.jsonl").exists());
+
+    // `--keep-unclassified` writes the complete stream into the artifact.
+    let complete = tmp.path().join("complete.jsonl");
+    let (ok, stdout, _) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        complete.to_str().unwrap(),
+        "--keep-unclassified",
+        "--no-duplicate-scan",
+    ]);
+    assert!(ok);
+    assert_eq!(read_lines(&complete).len(), 7, "every line is kept: {stdout}");
+    assert!(stdout.contains("rejected=0"), "{stdout}");
+    assert!(stdout.contains("UNCLASSIFIED="), "{stdout}");
+}
+
+/// Noise around a record — row numbers, timestamps, log levels, wrappers,
+/// dangling separators — is harmonised, and every removal is disclosed.
+#[test]
+fn extract_harmonises_noisy_lines() {
+    let tmp = TempDir::new("extractnoise");
+    let input = tmp.path().join("noise.txt");
+    fs::write(
+        &input,
+        "42. user@example.com:pw1\n\
+         [7] admin|pa$$2\n\
+         2026-12-26 12:00:01 INFO jane@example.com:secret3\n\
+         - https://example.com/x|bob|pw4\n\
+         \"user@example.com:pw5\"\n\
+         <https://example.com/y|bob|pw6>\n\
+         user@example.com:pw7 |\n\
+         123|user@example.com|pw8\n\
+         2026-12-26T12:00:01.123Z WARN [42] https://example.com:8443/a|bob|pw9\n",
+    )
+    .unwrap();
+    let out = tmp.path().join("noise.jsonl");
+    let (ok, stdout, stderr) = run_extract(&[
+        "extract",
+        input.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--no-duplicate-scan",
+    ]);
+    assert!(ok, "extract failed: {stdout}{stderr}");
+
+    let records = read_lines(&out);
+    assert_eq!(records.len(), 9, "every noisy line still yields a record: {records:#?}");
+    let types: Vec<&str> = records
+        .iter()
+        .map(|line| json_field(line, "record_type").unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        vec![
+            "EMAIL_PASSWORD",
+            "USERNAME_PASSWORD",
+            "EMAIL_PASSWORD",
+            "URL_USERNAME_PASSWORD",
+            "EMAIL_PASSWORD",
+            "URL_USERNAME_PASSWORD",
+            "EMAIL_PASSWORD",
+            "EMAIL_PASSWORD",
+            "URL_USERNAME_PASSWORD",
+        ]
+    );
+    // Passwords are what remained after the decoration, never what it hid.
+    let passwords: Vec<&str> = records
+        .iter()
+        .map(|line| json_field(line, "password").unwrap())
+        .collect();
+    assert_eq!(
+        passwords,
+        vec!["pw1", "pa$$2", "secret3", "pw4", "pw5", "pw6", "pw7", "pw8", "pw9"]
+    );
+    // Every removal is named...
+    for (index, note) in [
+        (0, "leading_line_number_removed"),
+        (1, "leading_line_number_removed"),
+        (2, "leading_timestamp_removed"),
+        (3, "leading_marker_removed"),
+        (4, "wrapper_removed"),
+        (5, "wrapper_removed"),
+        (6, "trailing_separator_removed"),
+        (7, "leading_line_number_removed"),
+    ] {
+        assert!(
+            records[index].contains(note),
+            "record {} must disclose {}: {}",
+            index + 1,
+            note,
+            records[index]
+        );
+    }
+    // ...including a stack of them.
+    for note in [
+        "leading_timestamp_removed",
+        "leading_log_level_removed",
+        "leading_line_number_removed",
+    ] {
+        assert!(records[8].contains(note), "stacked note {note} on the last record");
+    }
+    // The raw line is always the original, untouched.
+    assert_eq!(
+        json_field(&records[0], "raw_record"),
+        Some("42. user@example.com:pw1"),
+        "raw_record keeps the line as read"
+    );
+    // (quotes are escaped in the artifact, so the exact bytes are compared)
+    assert_eq!(
+        json_field(&records[4], "raw_record"),
+        Some("\\\"user@example.com:pw5\\\""),
+        "the wrapped raw line is kept exactly as read"
+    );
 }

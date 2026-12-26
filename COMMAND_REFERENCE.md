@@ -1,3 +1,18 @@
+`validation_notes` vocabulary: `missing_identifier`, `missing_password`,
+`empty_password`, `invalid_email`, `invalid_phone`, `invalid_url`,
+`invalid_host`, `invalid_port`, `unresolved_domain`, `ip_host`, `idn_host`,
+`trailing_dot`, `userinfo_present`, `phone_without_country_code`,
+`password_contains_delimiter`, `password_edge_whitespace`,
+`identifier_whitespace_trimmed`, `weak_identifier_evidence`,
+`multiple_identifiers`, `prose_password`, `unparsable_structure`,
+`empty_record`, `line_truncated`, `non_utf8_replaced`, `duplicate_label`,
+`duplicate_exact`, `duplicate_same_account`, `identifier_seen_on_other_domain`,
+`domain_seen_with_other_identifier`, and the harmonisation notes
+`leading_line_number_removed`, `leading_timestamp_removed`,
+`leading_log_level_removed`, `leading_marker_removed`, `wrapper_removed`,
+`trailing_separator_removed`, `trailing_counter_removed`,
+`trailing_comment_removed`, `trailing_whitespace_removed`.
+
 # datavault — Complete Command Reference
 
 `datavault` 2.0.0 is a storage-first, deduplicating record index: it discovers
@@ -857,18 +872,23 @@ ARGS:
     <PATH>...    Files or directories to read (one record per line)
 
 OPTIONS:
-    -h, --help                  Print help information
-        --max-line-bytes <N>    Maximum bytes read from one line; longer lines are truncated and
-                                flagged [default: 65536]
-        --no-duplicate-scan     Skip duplicate analysis (faster; no duplicate notes)
-    -o, --output <PATH>         Output JSON Lines file; written to a temp file and renamed when
-                                complete
-        --quiet                 Suppress the summary
-        --record-limit <N>      Stop after N records (0 = no limit); stopping early is reported
-                                [default: 0]
-        --valid-only            Write only records that need no review (VALID /
-                                VALID_WITH_WARNINGS); the rest are counted
-        --vault <PATH>          Vault directory (DATAVAULT_HOME, or <home>/.datavault)
+    -h, --help                     Print help information
+        --keep-unclassified        Write non-records into the main artifact too (complete stream)
+                                   instead of separating them
+        --max-line-bytes <N>       Maximum bytes read from one line; longer lines are truncated and
+                                   flagged [default: 65536]
+        --no-duplicate-scan        Skip duplicate analysis (faster; no duplicate notes)
+        --no-rejects               Do not write a rejects file (non-records are then only counted)
+    -o, --output <PATH>            Output JSON Lines file; written to a temp file and renamed when
+                                   complete
+        --quiet                    Suppress the summary
+        --record-limit <N>         Stop after N records (0 = no limit); stopping early is reported
+                                   [default: 0]
+        --rejects-output <PATH>    Where lines that are not records are written, with their reason
+                                   [default: <output>.rejects.jsonl]
+        --valid-only               Write only records that need no review (VALID /
+                                   VALID_WITH_WARNINGS); the rest are counted
+        --vault <PATH>             Vault directory (DATAVAULT_HOME, or <home>/.datavault)
 ```
 
 #### Settings
@@ -881,6 +901,9 @@ OPTIONS:
 | `--valid-only` | off | Write only records that need no human review (`classification_status` `VALID` or `VALID_WITH_WARNINGS`). Everything else is dropped and counted in `filtered=`. |
 | `--no-duplicate-scan` | off | Skip the duplicate analysis. The artifact then carries no `duplicate_*` notes. |
 | `--max-line-bytes <N>` | `65536` | Bytes read from a single line. A longer line is cut at the boundary (never mid-UTF-8 sequence, because the cut is at a byte boundary and the tail is replaced lossily), marked `line_truncated`, and counted. Minimum 16. |
+| `--rejects-output <PATH>` | `<output-stem>.rejects.jsonl` | Where lines that are not records are written (see *Disposition*). Staged and verified like the main artifact. |
+| `--no-rejects` | off | Write no rejects file; non-records are then only counted in the summary. |
+| `--keep-unclassified` | off | Write non-records into the main artifact as well (the complete stream), instead of separating them. Implies `--no-rejects`. |
 | `--quiet` | off | Print no summary (the artifact is still written and verified). |
 
 #### Examples
@@ -902,7 +925,7 @@ datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record
 |---|---|---|
 | `record_id` | integer | 1-based, contiguous, in output order. |
 | `record_type` | string | `URL_EMAIL_PASSWORD`, `EMAIL_PASSWORD`, `URL_PHONE_PASSWORD`, `PHONE_PASSWORD`, `URL_USERNAME_PASSWORD`, `USERNAME_PASSWORD`, or `UNCLASSIFIED`. |
-| `source_format` | string | `delimiter_pipe`, `delimiter_semicolon`, `delimiter_comma`, `delimiter_space`, `delimiter_colon`, `labelled`, `unparsable`, or `empty`. |
+| `source_format` | string | `delimiter_pipe`, `delimiter_semicolon`, `delimiter_comma`, `delimiter_space`, `delimiter_colon`, `labelled`, `single_field`, `unparsable`, or `empty`. A record only reaches the artifact with one of the first six; the last three describe lines that are counted and rejected (or written with `--keep-unclassified`). |
 | `source_line` | integer | 1-based line number in `source_file`. |
 | `url_original` | string \| null | The URL exactly as it appeared in the record. Never rewritten. |
 | `url_normalized` | string \| null | Lower-cased scheme/host, host in A-labels, IPv6 hosts bracketed. No scheme invention, no default-port stripping, no trailing-slash insertion. |
@@ -918,7 +941,7 @@ datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record
 | `password` | string \| null | Every byte after the separator (see *Passwords*). |
 | `classification_status` | string | `VALID`, `VALID_WITH_WARNINGS`, `INVALID`, `NEEDS_REVIEW`, `UNCLASSIFIED`. |
 | `validation_status` | string | Syntactic verdict without the ambiguity dimension: `VALID`, `VALID_WITH_WARNINGS`, `INVALID`, `UNCLASSIFIED`. |
-| `review_required` | boolean | `true` unless `classification_status` is `VALID` or `VALID_WITH_WARNINGS`. |
+| `review_required` | boolean | `true` unless `classification_status` is `VALID` or `VALID_WITH_WARNINGS` — so `INVALID` and `NEEDS_REVIEW` both need a human. |
 | `validation_notes` | array of strings | Sorted, deduplicated vocabulary below. |
 | `duplicate_of` | null | Reserved; duplicates are reported as notes, and nothing is ever merged or rewritten. |
 | `source_file` | string | Path of the file the record came from, as given. |
@@ -936,6 +959,12 @@ datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record
 
 #### Behaviour
 
+- **Identifiers need evidence.** A token is a username only when it could be
+  one: three to 64 characters, no whitespace, not prose, not a log level, not a
+  date, not an address, not a bare hostname, not a run of fewer than four
+  digits. A bare word on both sides of the separator (`admin:admin`) is stored
+  but disclosed as `weak_identifier_evidence`; a username-shaped word followed
+  by a sentence is not stored at all (`prose_password`).
 - **One identifier per record, or none.** The identifier is the field in the
   identifier position: an optional URL, then exactly one email / phone /
   username, then the password. When a strong identifier (email or phone) turns
@@ -965,17 +994,58 @@ datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record
   `raw_record` disambiguates it. Leading/trailing whitespace in a password is
   preserved and reported as `password_edge_whitespace`. A password is never
   used as an identifier, and no password is ever tested against anything.
+- **Noise is harmonised, never silently.** Real dumps wrap records in
+  scaffolding: row numbers (`42. `, `[7] `, `Row 12: `, `123|`), timestamps
+  (`2026-12-26 12:00:01 `, `…T12:00:01.123Z `), log levels (`INFO `, `WARN: `),
+  bullets (`- `, `* `, `> `), wrappers (`"…"`, `'…'`, `<…>`, `(…)`, `[…]`) and
+  trailing debris (` |`, `,,`, ` # comment`, ` [12]`). None of it is matched by
+  one blessed pattern: the engine *enumerates* the plausible readings of the
+  line — the line itself, plus every combination of a recognised leading and
+  trailing decoration — parses each one, and keeps the best by structure first,
+  then verdict, then fewest notes, then least context removed. Two guarantees
+  come out of that design: a line that already parses cleanly is **never**
+  rewritten (the search only runs when the raw reading is unusable or
+  self-contradicting), and every removal that is accepted is named in
+  `validation_notes` (`leading_line_number_removed`, `leading_timestamp_removed`,
+  `leading_log_level_removed`, `leading_marker_removed`, `wrapper_removed`,
+  `trailing_separator_removed`, `trailing_counter_removed`,
+  `trailing_comment_removed`, `trailing_whitespace_removed`) while `raw_record`
+  always keeps the original bytes.
+- **Only records are records.** A line becomes a record only when it really is
+  one of the six structures: exactly one primary identifier *and* a password.
+  Everything else — prose, log lines, headers, comments, a lone URL, a bare
+  email, an IP list — is counted by reason and written to the rejects artifact
+  with its exact text and the reason it was not stored: `no_fields` (nothing
+  credential-like), `no_password` (an identifier but no password), `no_identifier`
+  (a password but no identifier), `url_only` (a URL and nothing else),
+  `prose_password` (a username-shaped word followed by a sentence). Nothing is
+  dropped: `--keep-unclassified` writes the complete stream into the main
+  artifact instead, `--no-rejects` keeps the counts only, and `--rejects-output`
+  relocates the file.
+- **A bare `Word: word` line is a credential.** `User-Agent: Mozilla/5.0` is
+  structurally identical to `admin:hunter2`, so the engine stores it (flagged
+  when the evidence is thin) rather than pretending it can tell a header from a
+  login. The rejects artifact is where the lines that are *definitely* not
+  credentials go; `--valid-only` is how a reviewer gets a set that needs no
+  attention at all.
 - **Nothing is discarded.** Blank lines are counted (`blank=`), bytes that are
   not UTF-8 are replaced (JSON must be UTF-8) and counted (`non_utf8=`), overlong
-  lines are cut and flagged, records that do not parse are written as
-  `UNCLASSIFIED` with their `raw_record` intact, and a record limit stops the
-  run with an explicit message.
+  lines are cut and flagged, and a record limit stops the run with an explicit
+  message. Text that survives harmonisation is preserved in `raw_record`; text
+  that is not a record survives in the rejects artifact.
 - **Duplicate analysis has four levels**, all reported as notes on the record
   that follows the first occurrence: `duplicate_exact` (same line),
   `duplicate_same_account` (same identifier, different password),
   `identifier_seen_on_other_domain`, `domain_seen_with_other_identifier`.
   Records are never merged, and a bounded index (`4,000,000` entries) turns on
   `dedupe_saturated` rather than growing without limit.
+- **Fifteen stages, each independently testable.** Input acquisition, record
+  boundary, noise harmonisation, format identification, URL identification,
+  identifier classification, password boundary detection, hostname/domain
+  separation, field validation, normalisation, duplicate analysis, classification
+  and review, output generation, integrity verification, and the summary. The
+  code is laid out the same way (`src/extract/{mod,sanitize,layout,url,tokens,psl,emit}.rs`),
+  so a defect points at a stage.
 - **Streaming.** Files are read line by line through a `BufReader`; each record
   is serialised straight into the staging file. Measured on this machine
   (release build): 2,000,000 records in 18 s at 6 MiB peak RSS without the

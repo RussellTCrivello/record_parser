@@ -4,6 +4,36 @@
 
 ### Added
 
+- `datavault extract` restructuring (one module per pipeline stage:
+  `src/extract/{mod,sanitize,layout,url,tokens,psl,emit}.rs`) plus two new
+  stages:
+  - **Noise harmonisation.** Row numbers (`42. `, `[7] `, `Row 12: `, `123|`),
+    timestamps, log levels, bullets, wrappers (`"…"`, `<…>`, `(…)`, `[…]`) and
+    trailing debris (` |`, `,,`, ` # comment`, ` [12]`) are enumerated as
+    candidate readings; each is parsed and the best wins (structure, then
+    verdict, then fewest notes, then least context removed). Every accepted
+    removal is named in `validation_notes` and `raw_record` keeps the original
+    line. A line that already parses cleanly is never rewritten, and numeric
+    usernames (`1234:pw`) are not mistaken for row numbers. 1,000,000 fully
+    decorated lines classify in 21 s at 6 MiB RSS.
+  - **Disposition.** Only one of the six structures is a record: exactly one
+    identifier *and* a password. Prose, log lines, comments, lone URLs, bare
+    emails and IP lists are counted by reason (`no_fields`, `no_password`,
+    `no_identifier`, `url_only`, `prose_password`) and written to a rejects
+    artifact whose lines carry their source, reason and exact text
+    (`--rejects-output`, `--no-rejects`; `--keep-unclassified` writes the
+    complete stream into the main artifact instead). The rejects file is
+    staged, renamed and read back like the main artifact, and the summary
+    reports `rejected=` and the reasons.
+  - **Evidence-based classification.** Usernames need evidence (length, no
+    prose, no log level, no date, no hostname, four or more digits for a
+    numeric handle); a bare word on both sides of the separator is stored and
+    disclosed as `weak_identifier_evidence`; a username followed by a sentence
+    is not stored (`prose_password`). `review_required` is now true for
+    `INVALID` as well, so a defective record can never pass `--valid-only`.
+  - A separator next to a space inside a password (`pw |`, `pw, 2024-01-01`)
+    marks the record `NEEDS_REVIEW` without touching the value.
+
 - New `datavault extract` command: classifies raw text files into structured
   JSON Lines, one object per record, without touching a vault.
   - Six primary record structures (`URL_EMAIL_PASSWORD`, `EMAIL_PASSWORD`,

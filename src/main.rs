@@ -191,6 +191,19 @@ struct ExtractArgs {
     valid_only: bool,
     #[clap(long, help = "Skip duplicate analysis (faster; no duplicate notes)")]
     no_duplicate_scan: bool,
+    #[clap(
+        long,
+        value_name = "PATH",
+        help = "Where lines that are not records are written, with their reason [default: <output>.rejects.jsonl]"
+    )]
+    rejects_output: Option<String>,
+    #[clap(long, help = "Do not write a rejects file (non-records are then only counted)")]
+    no_rejects: bool,
+    #[clap(
+        long,
+        help = "Write non-records into the main artifact too (complete stream) instead of separating them"
+    )]
+    keep_unclassified: bool,
     #[clap(long, default_value_t = extract::DEFAULT_MAX_LINE_BYTES, value_name = "N", help = "Maximum bytes read from one line; longer lines are truncated and flagged")]
     max_line_bytes: usize,
     #[clap(long, help = "Suppress the summary")]
@@ -884,6 +897,16 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
     }
 }
 
+/// `records.jsonl` -> `records.rejects.jsonl`, beside the artifact.
+fn default_rejects_path(output: &std::path::Path) -> PathBuf {
+    let stem = output.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "records".to_string());
+    let name = format!("{}.rejects.jsonl", stem);
+    match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
 fn run_extract(args: &ExtractArgs) -> std::result::Result<(), i32> {
     let paths: Vec<PathBuf> = args.paths.iter().map(PathBuf::from).collect();
     if paths.is_empty() {
@@ -894,11 +917,22 @@ fn run_extract(args: &ExtractArgs) -> std::result::Result<(), i32> {
         eprintln!("error: --max-line-bytes must be at least 16");
         return Err(2);
     }
+    let output = PathBuf::from(&args.output);
+    let rejects_output = if args.no_rejects || args.keep_unclassified {
+        None
+    } else {
+        Some(match &args.rejects_output {
+            Some(path) => PathBuf::from(path),
+            None => default_rejects_path(&output),
+        })
+    };
     let options = extract::ExtractOptions {
-        output: PathBuf::from(&args.output),
+        output,
         record_limit: args.record_limit,
         valid_only: args.valid_only,
         duplicate_scan: !args.no_duplicate_scan,
+        rejects_output,
+        keep_unclassified: args.keep_unclassified,
         max_line_bytes: args.max_line_bytes,
     };
     let outcome = extract::run_extract(&paths, &options)

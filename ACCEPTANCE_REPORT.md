@@ -659,3 +659,118 @@ Design decisions worth pinning (all covered by tests):
    run that introduces the *next* labelled field; everything else — leading
    spaces after the separator included — is part of the value, and edge
    whitespace is disclosed as `password_edge_whitespace`.
+
+## Addendum — 2026-12-26 (fifth pass): `datavault extract` restructured, noise harmonised, disposition split
+
+The brief for this pass was a restructure rather than a patch: the extraction
+engine had to become a stage tree with each stage independently testable, learn
+to recognise well-formed records that are wrapped in scaffolding, and stop
+storing lines that are not records at all. All three are done and covered by
+tests (`87` unit tests, `30` regression end-to-end tests, `2` migration, `2`
+report — 121 passing, 0 failed).
+
+### 1. One module per stage
+
+`src/extract.rs` (one 2,300-line file) is gone. The engine is now
+`src/extract/{mod,sanitize,layout,url,tokens,psl,emit}.rs`:
+
+| Module | Stage |
+| --- | --- |
+| `mod.rs` | input acquisition, streaming loop, disposition, summary |
+| `sanitize.rs` | noise harmonisation (candidate readings of a line) |
+| `layout.rs` | field layout: format identification, boundary detection, assembly, ranking |
+| `url.rs` | URL decomposition (never fails) |
+| `tokens.rs` | token classification and evidence |
+| `psl.rs` | public suffix list, hostname validity, punycode |
+| `emit.rs` | JSON Lines emission, duplicate index, verification |
+
+`mod.rs` documents the stage table; the tests name the stage they exercise, so
+a failure points at a stage rather than at "the parser".
+
+### 2. Noise is harmonised by enumeration, not by a pattern zoo
+
+Scaffolding around records varies without limit — `42. `, `[7] `, `Row 12: `,
+`123|`, `2026-12-26 12:00:01 `, `…T12:00:01.123Z `, `INFO `, `WARN: `, `- `,
+`> `, `"…"`, `'…'`, `<…>`, `(…)`, `[…]`, ` |`, `,,`, ` # comment`, ` [12]` — so
+the sanitizer does not try to name it. It enumerates the plausible readings of
+the line (the line itself plus every combination of a recognised leading and
+trailing decoration, bounded at six leading and four trailing steps), parses
+each reading, and keeps the best by **structure first, then verdict, then
+fewest notes, then least context removed**. Consequences that are pinned by
+tests:
+
+- The raw line is always a candidate and wins ties, so a line that already
+  parses cleanly is never rewritten (`a_clean_record_is_never_rewritten`).
+- Every accepted removal is named in `validation_notes`, and `raw_record`
+  keeps the original bytes (`noisy_lines_are_harmonised_and_every_removal_is_named`).
+- A numeric first field is only a decoration when the remaining reading is a
+  record; `1234:pw` stays a numeric username
+  (`a_numeric_first_field_is_not_eaten_when_it_could_be_a_username`).
+- A real URL is never eaten as a decoration
+  (`a_real_url_is_never_treated_as_noise`).
+- The candidate list is a fixed-size, allocation-light structure that borrows
+  from the line (`Candidate<'a>`, `MAX_CANDIDATES = 32`, `Notes` as an inline
+  array), so a multi-million-line corpus cannot grow memory with noise.
+
+### 3. Only records are records
+
+A line becomes a record only when it has exactly one primary identifier **and**
+a password. Everything else is now counted by reason and written to a rejects
+artifact instead of being stored:
+
+| Reason | Meaning |
+| --- | --- |
+| `no_fields` | nothing credential-like (prose, log line, comment, IP list) |
+| `no_password` | an identifier, no password (a bare email) |
+| `no_identifier` | a password-shaped value, no identifier |
+| `url_only` | a URL and nothing else |
+| `prose_password` | a username-shaped word followed by a sentence |
+
+`--rejects-output` sets the path (default `<output-stem>.rejects.jsonl`),
+`--no-rejects` keeps only the counts, and `--keep-unclassified` writes the
+complete stream into the main artifact for callers that want one file. The
+rejects file is staged, renamed and read back (its line count must equal the
+reported `rejected` count) exactly like the main artifact.
+
+### 4. Evidence replaces optimism
+
+A token is a username only when it could be one — three to 64 characters, no
+whitespace, not prose, not a log level, not a date, not an address, not a bare
+hostname, and four or more digits for a numeric handle (two or three digits are
+a row number). A bare word on both sides (`admin:admin`) is stored and disclosed
+as `weak_identifier_evidence`; a username-shaped word followed by a sentence is
+not stored (`prose_password`). `review_required` is now also true for `INVALID`,
+so a defective record can never slip through `--valid-only`.
+
+A known and deliberate boundary: `User-Agent: Mozilla/5.0` is structurally
+identical to `admin:hunter2`, and the engine stores it (thin evidence is
+disclosed) rather than pretending a header can be told from a login. Lines that
+are *definitely* not credentials are the ones the rejects stage recognises.
+`--valid-only` is the reviewer's path to a set that needs no attention.
+
+### 5. Verification
+
+```
+cargo test --offline                       121 passed, 0 failed
+cargo build --offline --release            clean (no warnings)
+strict lint pass (-W unused_qualifications, trivial_casts,
+  trivial_numeric_casts, single_use_lifetimes,
+  elided_lifetimes_in_paths, variant_size_differences,
+  unused_import_braces)                    clean
+```
+
+Scale (release build, 2-vCPU sandbox):
+
+| Corpus | Time | Peak RSS | Artifact |
+| --- | --- | --- | --- |
+| 1,000,000 clean records | 10.3 s | 91 MiB | 693 MB, `verified=ok` |
+| 1,000,000 decorated records (`42. `, `INFO `, `[n] … |`) | 21.1 s | 6 MiB | 741 MB, 1,000,000 records, none rejected |
+
+The noisy corpus is the worst case for the harmoniser — every line needs the
+candidate enumeration — and it stays flat in memory because the candidates
+borrow from the line buffer.
+
+Acceptance criteria affected by this pass (all re-verified): noise tolerance
+without data loss (criteria 3, 12), one identifier per record with ambiguity
+flagged (2, 6), no improvised storage of lines that match no category (13), all
+tests passing (15), and streaming for large datasets (11).

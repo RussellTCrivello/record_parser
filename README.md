@@ -136,7 +136,7 @@ complete flag list and defaults for each):
 | `search` | Metadata search, or ripgrep-style original-content search (`--pattern`) |
 | `export` | On-demand CSV/XLSX export (filters, `--columns`, `--redact`, `--prune`) |
 | `organize` | Prepare recognized records as a Frappe "Datavault" import SQLite file (`--output`, `--type`, `--max-expansions`, `--extra-as-unknown`, `--dry-run`) |
-| `extract` | Classify raw text files into structured JSON Lines (`--output`, `--valid-only`, `--record-limit`, `--no-duplicate-scan`, `--max-line-bytes`) |
+| `extract` | Classify raw text files into structured JSON Lines (`--output`, `--valid-only`, `--rejects-output`, `--keep-unclassified`, `--record-limit`, `--max-line-bytes`) |
 | `verify` | Verify database, archive blocks, and source references (`--integrity`) |
 | `stats` | Measured storage accounting (`--storage-breakdown`, `--json`, `--persist`) |
 | `report` | Analytics and data-quality report (`--format` text, JSON, Markdown, or CSV; `--output`; `--persist`) |
@@ -244,14 +244,24 @@ than one being picked. URLs are decomposed into `url_original` (exact),
 Suffix List snapshot and stays `null` when it cannot be determined, so nothing
 is ever inferred. Passwords are opaque and lossless: every byte after the
 separator is preserved, including spaces and any `:`, `;`, `|` or `=` inside
-it, and a delimiter a password had to absorb is disclosed with a note. Records
-are never merged, blank lines and non-UTF-8 bytes are counted, unparsable lines
-are written as `UNCLASSIFIED` with their source text, and the artifact is
-verified by reading it back before the run reports `verified=ok`.
+it, and a delimiter a password had to absorb is disclosed with a note. Records are never merged and the artifact is verified by reading it back before
+the run reports `verified=ok`.
+
+Real dumps are noisy, so the engine harmonises each line before judging it: row
+numbers (`42. `, `[7] `, `Row 12: `, `123|`), timestamps, log levels, bullets,
+wrappers and trailing debris are enumerated as candidate readings, each one is
+parsed, and the best wins — with every removal named in `validation_notes` and
+the original line kept in `raw_record`. A line that already parses is never
+rewritten. Lines that are not credentials at all (prose, log messages, lone
+URLs, bare emails, IP lists) are not records: they are counted by reason and
+written to a rejects artifact beside the output (`records.rejects.jsonl`), so
+the main artifact holds only records and nothing is lost.
 
 ```sh
 datavault extract ./dump.txt --output records.jsonl
 datavault extract ./corpus --output records.jsonl --valid-only --no-duplicate-scan
+# complete stream, nothing separated out
+datavault extract ./corpus --output records.jsonl --keep-unclassified
 ```
 
 Peak memory does not grow with the input: 4,000,000 records stream in 34 s at
