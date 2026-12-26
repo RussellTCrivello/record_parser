@@ -2,11 +2,11 @@
   "generated_by": "tools/frappe_parity.py",
   "note": "Derived from the named upstream checkout by executing its own datavault_config.py, import_utils.py and export_utils.py and by reading its DocType JSON. Do not edit by hand.",
   "upstream": {
-    "version": "2.0.0",
-    "commit": "c8a7c0c1abc2c74fb22bc08ab4d1120a13efca09",
-    "commit_date": "2026-12-22",
-    "commit_subject": "Merge pull request #7 from josuecano22222-rgb/arena/4f03241e-datavault",
-    "config": "/tmp/dv_target/datavault/datavault_config.py",
+    "version": "2.1.0",
+    "commit": "26d2aeef165df034a989a3c2337c2dbe4927d14e",
+    "commit_date": "2026-12-26",
+    "commit_subject": "Merge pull request #10 from josuecano22222-rgb/main",
+    "config": "/tmp/dv_branch/datavault/datavault_config.py",
     "app": "datavault"
   },
   "primary_doctype": "Datavault Entry",
@@ -1114,5 +1114,75 @@
   "databases": [
     "mariadb",
     "postgres"
-  ]
+  ],
+  "db_import": {
+    "module": "datavault/db_import_contract.py",
+    "table": "frappe_import",
+    "columns": [
+      "row_id",
+      "source_record_id",
+      "source_path",
+      "source_line",
+      "entry_id",
+      "naming_series",
+      "type",
+      "url_name",
+      "domain_name",
+      "email_address",
+      "username",
+      "phone",
+      "password",
+      "ipv4_or_ipv6",
+      "unknown"
+    ],
+    "value_columns": [
+      "url_name",
+      "domain_name",
+      "email_address",
+      "username",
+      "phone",
+      "password",
+      "ipv4_or_ipv6",
+      "unknown"
+    ],
+    "required_columns": [
+      "row_id",
+      "entry_id",
+      "naming_series",
+      "type",
+      "url_name",
+      "domain_name",
+      "email_address",
+      "username",
+      "phone",
+      "password",
+      "ipv4_or_ipv6",
+      "unknown"
+    ],
+    "provenance_columns": [
+      "source_record_id",
+      "source_path",
+      "source_line"
+    ],
+    "entry_id_column": "entry_id",
+    "entry_id_fieldname": "entry_name",
+    "tuning": {
+      "DEFAULT_BATCH_SIZE": 500,
+      "MAX_BATCH_SIZE": 5000,
+      "DEFAULT_PREVIEW_ROWS": 200,
+      "MAX_REPORTED_ROWS": 200,
+      "MAX_RETRY_ROWS": 900,
+      "MAX_JOB_HISTORY": 20,
+      "STALE_AFTER_SECONDS": 180,
+      "CHECKPOINT_ROWS": 100,
+      "PACING_SLICE_SECONDS": 0.25,
+      "MAX_ROWS_PER_SECOND": 10000.0,
+      "MIN_ROWS_PER_SECOND": 0.01
+    },
+    "import_type_labels": {
+      "INSERT": "Insert New Records",
+      "UPDATE": "Update Existing Records",
+      "UPSERT": "Insert or Update Records"
+    }
+  }
 }

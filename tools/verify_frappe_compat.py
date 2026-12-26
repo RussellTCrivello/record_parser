@@ -21,14 +21,19 @@ Sections, in order:
                   DocType limits.  Runs offline, no checkout needed.
 2. `artifact`  -- every row of a `datavault organize` SQLite file, through the
                   app's analyzer, comparing values and types cell by cell.
-3. `csv`       -- a CSV from `tools/organize_to_import.py`, read back with the
+3. `import`    -- the app's whole-database reader (2.1.0+): table and column
+                  order, INTEGER `row_id`, integrity, the paged `row_id` query
+                  and its plan, dense ids for `start_after`, our mirror of
+                  `row_to_import` against the app's, a read-only copy, and
+                  throughput.
+4. `csv`       -- a CSV from `tools/organize_to_import.py`, read back with the
                   app's reader and analyzer, compared cell by cell.
-4. `xlsx`      -- the same for XLSX (needs openpyxl).
-5. `collation` -- rows the target database will refuse as duplicates, which is
+5. `xlsx`      -- the same for XLSX (needs openpyxl).
+6. `collation` -- rows the target database will refuse as duplicates, which is
                   documented behaviour of the database, not of the export.
-6. `drift`     -- regenerate the parity fixtures from a checkout and compare
+7. `drift`     -- regenerate the parity fixtures from a checkout and compare
                   them with the committed ones.
-7. `selftest`  -- negative controls: deliberately broken rows must be refused,
+8. `selftest`  -- negative controls: deliberately broken rows must be refused,
                   so a green run means the checks above can fail.
 
 Exit code: 0 when every check passes, 1 when any check fails, 2 on a usage or
@@ -51,9 +56,11 @@ import argparse
 import importlib.util
 import json
 import re
+import os
 import sqlite3
 import sys
 import tempfile
+import time
 import types
 import zipfile
 from dataclasses import dataclass, field
@@ -316,7 +323,9 @@ COLLISION_ROWS: list[tuple[str, dict[str, str], str]] = [
 ]
 
 
-def make_sample_artifact(path: Path, contract: Mapping[str, Any]) -> int:
+def make_sample_artifact(
+    path: Path, contract: Mapping[str, Any], extra_rows: int = 0
+) -> int:
     """Write a `frappe_import` artifact covering every combination and value rule.
 
     The schema, the columns and the invariants are the ones `src/organize.rs`
@@ -372,6 +381,15 @@ def make_sample_artifact(path: Path, contract: Mapping[str, Any]) -> int:
             row = {field: "" for field in VALUE_FIELDS}
             row.update(values)
             row["type"] = type_name
+            rows.append(row)
+        # Padding for throughput measurements: realistic rows, unique values, the
+        # same shape `organize` writes (URL + e-mail + password).
+        for index in range(1, extra_rows + 1):
+            source = unique_values(1_000_000 + index)
+            row = {field: "" for field in VALUE_FIELDS}
+            for field in ("url_name", "domain_name", "email_address", "password"):
+                row[field] = source[field]
+            row["type"] = "URL_DOMAIN_EMAIL_PASSWORD"
             rows.append(row)
 
         insert = (
@@ -878,6 +896,423 @@ def section_projection(
         )
 
 
+# ------------------------------------------------- whole-database import
+
+def _mirror_row_to_import(row: Mapping[str, Any]) -> dict[str, str]:
+    """Mirror of `db_import_contract.row_to_import` for the offline path.
+
+    The app's version is used whenever a checkout is present, and
+    `section_import` compares the two on every row, so a drift in this mirror
+    shows up as a failed check instead of a quiet difference.
+    """
+
+    def text(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value)
+
+    payload: dict[str, str] = {}
+    combination_type = text(row.get("type"))
+    if combination_type:
+        payload["type"] = combination_type
+    naming_series = text(row.get("naming_series"))
+    if naming_series:
+        payload["naming_series"] = naming_series
+    entry_name = text(row.get("entry_id"))
+    if entry_name:
+        payload["entry_name"] = entry_name
+    for field in VALUE_FIELDS:
+        value = text(row.get(field))
+        if not value:
+            continue
+        if field != "password" and not value.strip():
+            continue
+        payload[field] = value
+    return payload
+
+
+def _stream_like_the_app(
+    path: Path, columns: Sequence[str], batch_size: int = 500
+) -> tuple[int, float, list[dict[str, Any]]]:
+    """Run the app's reader exactly: read-only, query_only, row_id order, paged.
+
+    `db_import._stream_rows` opens `mode=ro`, sets `PRAGMA query_only = ON`, then
+    selects every `ARTIFACT_COLUMNS` entry for `row_id > ?` ordered by `row_id`,
+    `fetchmany(batch_size)` at a time, so this is the same I/O pattern.
+    """
+
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        select = ", ".join(f'"{column}"' for column in columns)
+        cursor = connection.execute(
+            f"SELECT {select} FROM frappe_import WHERE row_id > ? ORDER BY row_id", (0,)
+        )
+        started = time.perf_counter()
+        count = 0
+        kept: list[dict[str, Any]] = []
+        while True:
+            rows = cursor.fetchmany(batch_size)
+            if not rows:
+                break
+            for row in rows:
+                count += 1
+                if len(kept) < 5000:
+                    kept.append(dict(zip(columns, row)))
+        elapsed = time.perf_counter() - started
+        return count, elapsed, kept
+    finally:
+        connection.close()
+
+
+def section_import(
+    report: Report,
+    contract: Mapping[str, Any],
+    path: Path,
+    app: App | None,
+) -> None:
+    """Verify the artifact against the app's whole-database import contract.
+
+    The app reads the file directly (`datavault/db_import.py`), so the file is
+    the interface.  Everything that reader does is reproduced here: the column
+    order it selects, the integer `row_id` it insists on, the read-only open, the
+    paged `row_id` scan, and its projection of a row onto provider fieldnames.
+    """
+
+    report.start("import")
+    db = contract.get("db_import") or {}
+    if not db:
+        report.check(False, "the contract fixture records the whole-database reader")
+        return
+
+    columns = db["columns"]
+    required = db["required_columns"]
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        info = [
+            (str(row[1]), str(row[2] or ""))
+            for row in connection.execute("PRAGMA table_info('frappe_import')")
+        ]
+        integrity = connection.execute("PRAGMA integrity_check").fetchone()
+    finally:
+        connection.close()
+
+    present = [name for name, _declared in info]
+    report.equal(db["table"], "frappe_import", "the app reads a table named frappe_import")
+    report.equal(present, list(columns), "our columns are the reader's ARTIFACT_COLUMNS, in order")
+    report.equal(
+        [column for column in required if column not in present],
+        [],
+        "every REQUIRED_COLUMNS entry is present",
+    )
+    declared_row_id = next((declared for name, declared in info if name == "row_id"), "")
+    report.check(
+        bool(declared_row_id) and "INT" in declared_row_id.upper(),
+        "row_id is declared INTEGER",
+        declared_row_id,
+    )
+    report.check(
+        not any(token in declared_row_id.upper() for token in ("TEXT", "CHAR", "CLOB")),
+        "row_id is not a text type (the reader refuses those)",
+        declared_row_id,
+    )
+    report.equal(integrity[0] if integrity else "", "ok", "the artifact passes integrity_check")
+
+    sidecars = [
+        suffix
+        for suffix in ("-wal", "-shm", "-journal")
+        if path.with_name(path.name + suffix).exists()
+    ]
+    report.equal(sidecars, [], "the artifact is one file, with no journal or WAL sidecar")
+
+    # Their exact read: paged, ordered, read-only.
+    total, elapsed, rows = _stream_like_the_app(path, columns)
+    report.check(total > 0, "the reader sees rows", f"{total} rows")
+    report.check(
+        elapsed > 0,
+        f"the reader's query runs in {elapsed * 1000:.1f} ms",
+        f"{total / elapsed:,.0f} rows/s" if elapsed else "",
+    )
+
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        select = ", ".join(f'"{column}"' for column in columns)
+        plan = [
+            str(row[3])
+            for row in connection.execute(
+                f"EXPLAIN QUERY PLAN SELECT {select} FROM frappe_import "
+                f"WHERE row_id > ? ORDER BY row_id",
+                (0,),
+            )
+        ]
+        summary_started = time.perf_counter()
+        summary_row = connection.execute(
+            "SELECT COUNT(*) AS rows, MIN(row_id) AS first_row_id, "
+            "MAX(row_id) AS last_row_id FROM frappe_import"
+        ).fetchone()
+        summary_ms = (time.perf_counter() - summary_started) * 1000
+    finally:
+        connection.close()
+
+    report.check(
+        any("INTEGER PRIMARY KEY" in step or "rowid" in step.lower() for step in plan),
+        "the reader's query is a rowid range scan",
+        " / ".join(plan),
+    )
+    report.check(
+        not any("TEMP B-TREE" in step.upper() for step in plan),
+        "the reader's query needs no sort",
+        " / ".join(plan),
+    )
+    report.check(
+        summary_ms < 2000,
+        f"the summary query (COUNT/MIN/MAX) costs {summary_ms:.1f} ms",
+        f"{summary_row[0]} rows, row_id {summary_row[1]}..{summary_row[2]}",
+    )
+    first_row_id, last_row_id = summary_row[1], summary_row[2]
+    report.check(
+        first_row_id in (1, None) or (last_row_id - first_row_id + 1) == summary_row[0],
+        "row ids are dense, so `start_after` resumes without a gap",
+        f"first {first_row_id}, last {last_row_id}, rows {summary_row[0]}",
+    )
+
+    # Their projection: `row_to_import` then the analyser the provider calls.
+    projected = 0
+    problems: list[str] = []
+    drifts: list[str] = []
+    for row in rows:
+        payload = _mirror_row_to_import(row)
+        if app is not None:
+            reference = _app_row_to_import(app, row)
+            if reference is not None and reference != payload:
+                drifts.append(f"row {row.get('row_id')}: mirror {payload} != app {reference}")
+        analysis = (
+            app.analyze(payload) if app is not None else _analyze_offline(payload, contract)
+        )
+        if analysis is not None and analysis.errors:
+            problems.append(f"row {row.get('row_id')}: {'; '.join(analysis.errors)}")
+        projected += 1
+    report.equal(drifts[:3], [], "our projection of a row equals the app's row_to_import")
+    report.equal(
+        problems[:3],
+        [],
+        f"every row the reader yields imports cleanly ({projected} sampled)",
+    )
+    report.check(projected > 0, "the projection was exercised", f"{projected} rows")
+
+    # Provenance: the reader selects it unconditionally, so it is required in
+    # practice even though REQUIRED_COLUMNS omits it.
+    optional = [column for column in db["provenance_columns"]]
+    # A missing column is silent, not fatal: the reader quotes every column, and
+    # SQLite still resolves a quoted name it cannot find as a *string literal*.
+    # An artifact without provenance therefore imports with `source_path` equal to
+    # the text "source_path".  This probe demonstrates the hazard, so the schema
+    # check above is not decoration.
+    probe = path.with_name(".probe-missing-column.sqlite")
+    fabricated = ""
+    try:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+        kept = [column for column in columns if column not in optional]
+        projection = ", ".join(f'"{column}"' for column in kept)
+        target = sqlite3.connect(probe)
+        target.execute("ATTACH ? AS src", (f"file:{path.as_posix()}?mode=ro",))
+        target.execute(f"CREATE TABLE frappe_import AS SELECT {projection} FROM src.frappe_import")
+        target.commit()
+        target.close()
+        kept_connection = sqlite3.connect(f"file:{probe.as_posix()}?mode=ro", uri=True)
+        select = ", ".join(f'"{column}"' for column in columns)
+        first = kept_connection.execute(
+            f"SELECT {select} FROM frappe_import ORDER BY row_id LIMIT 1"
+        ).fetchone()
+        kept_connection.close()
+        if first is not None:
+            fabricated = str(dict(zip(columns, first)).get("source_path", ""))
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+    report.equal(
+        fabricated,
+        optional[1] if len(optional) > 1 else "source_path",
+        "a column the reader selects but the artifact lacks arrives as its own name",
+    )
+
+    # Our provenance is real, so a failure report points somewhere.
+    placeholders = [
+        row.get(field)
+        for row in rows
+        for field in optional
+        if str(row.get(field, "")) in {"", field}
+    ]
+    report.equal(placeholders[:3], [], "no provenance cell is empty or a column name")
+    paths = [str(row.get("source_path", "")) for row in rows]
+    report.check(
+        all(path.startswith("hmac:") or "\\" in path or "/" in path for path in paths),
+        "every source_path is a path or an hmac token",
+        paths[0] if paths else "",
+    )
+    report.check(
+        all(column in present for column in optional),
+        "our artifact carries the provenance columns",
+        ", ".join(optional),
+    )
+
+    # Read-only media: the same file, unreadable-for-write, must still read.
+    readonly_copy = path.with_name(".probe-readonly.sqlite")
+    try:
+        readonly_copy.write_bytes(path.read_bytes())
+        os.chmod(readonly_copy, 0o444)
+        count, _, _ = _stream_like_the_app(readonly_copy, columns)
+        report.check(count == total, "a write-protected copy reads identically", f"{count} rows")
+    finally:
+        try:
+            os.chmod(readonly_copy, 0o644)
+        except OSError:
+            pass
+        try:
+            readonly_copy.unlink()
+        except OSError:
+            pass
+
+    # Throughput: the artifact's share of an import.
+    if total >= 2000:
+        samples = []
+        for _ in range(3):
+            sample_count, sample_elapsed, _rows = _stream_like_the_app(path, columns)
+            samples.append((sample_count, sample_elapsed))
+        count, best = min(samples, key=lambda pair: pair[1])
+        size = path.stat().st_size
+        per_row_us = best / count * 1e6
+        report.check(
+            True,
+            f"read throughput {count / best:,.0f} rows/s",
+            f"{size / 1e6 / best:.0f} MB/s, {per_row_us:.2f} us/row, "
+            f"{per_row_us / 1000:.4f} ms per row of import budget",
+        )
+        report.check(
+            per_row_us < 1000,
+            "reading a row costs well under a millisecond",
+            f"{per_row_us:.1f} us",
+        )
+    else:
+        report.check(
+            True,
+            "throughput skipped: sample is too small to measure",
+            f"{total} rows; use --rows 200000 with --make-sample",
+        )
+
+    # The tuning knobs worth telling an operator about.
+    tuning = db.get("tuning") or {}
+    report.check(
+        tuning.get("MAX_BATCH_SIZE", 0) >= tuning.get("DEFAULT_BATCH_SIZE", 0),
+        "the app exposes a larger batch than its default",
+        f"default {tuning.get('DEFAULT_BATCH_SIZE')}, max {tuning.get('MAX_BATCH_SIZE')}",
+    )
+
+
+def _app_row_to_import(app: App, row: Mapping[str, Any]) -> dict[str, str] | None:
+    """The app's own `row_to_import`, when the checkout provides it."""
+
+    module = sys.modules.get("datavault.db_import_contract")
+    if module is None:
+        contract_path = app.path / "datavault" / "db_import_contract.py"
+        if not contract_path.exists():
+            return None
+        try:
+            module = importlib.import_module("datavault.db_import_contract")
+        except ImportError:
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "datavault.db_import_contract", contract_path
+                )
+                module = importlib.util.module_from_spec(spec)
+                sys.modules["datavault.db_import_contract"] = module
+                spec.loader.exec_module(module)
+            except Exception:  # noqa: BLE001 - a missing reader is not a failure
+                return None
+    try:
+        return module.row_to_import(row)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _analyze_offline(payload: Mapping[str, str], contract: Mapping[str, Any]) -> Any:
+    """Without a checkout, check a projected row against the contract fixture.
+
+    This is not a re-implementation of the app's inference; the value rules are
+    already pinned by `frappe_parity.tsv` and replayed by the Rust unit test.  It
+    checks the properties a projected row must have to be importable at all: a
+    stored password, at least one identifier, a declared type from the 56 (or a
+    populated set that forms one), cells within the stored limits, and a parseable
+    IP when that column is used.
+    """
+
+    import ipaddress
+
+    analysis = _OfflineAnalysis()
+    analysis.values = dict(payload)
+    limit = int(contract["max_value_chars"])
+    identifiers = {"email_address", "username", "phone"}
+    types = {entry["name"]: tuple(entry["fields"]) for entry in contract["types"]}
+
+    for field, value in payload.items():
+        if field in ("type", "entry_name", "naming_series"):
+            continue
+        if "\x00" in value:
+            analysis.errors.append("a value contains a character that cannot be stored")
+        elif len(value) > limit:
+            analysis.errors.append(f"{LABELS.get(field, field)} exceeds {limit} characters")
+        elif field == "ipv4_or_ipv6":
+            try:
+                ipaddress.ip_address(value)
+            except ValueError:
+                analysis.errors.append("Enter a valid IPv4 or IPv6 address")
+
+    if not payload.get("password"):
+        analysis.errors.append("Password is required")
+    if not identifiers & set(payload):
+        analysis.errors.append("Could not determine a unique Datavault type")
+
+    declared = payload.get("type", "")
+    # `unknown` is the app's one optional value: it is visible for every type and
+    # never part of one, so an entry may carry it beside any combination.
+    populated = {
+        field for field in VALUE_FIELDS if payload.get(field) and field != "unknown"
+    }
+    if declared:
+        if declared not in types:
+            analysis.errors.append("Select a valid Datavault combination type")
+            analysis.combination_type = None
+        else:
+            analysis.combination_type = declared
+            allowed = set(types[declared])
+            if populated - allowed:
+                analysis.errors.append("a field is not valid for this type")
+            if allowed - populated:
+                analysis.errors.append("a required field is missing")
+    else:
+        match = next(
+            (name for name, fields in types.items() if set(fields) == populated), None
+        )
+        analysis.combination_type = match
+        if match is None:
+            analysis.errors.append("Could not determine a unique Datavault type")
+    return analysis
+
+
+class _OfflineAnalysis:
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+        self.combination_type: str | None = None
+        self.values: dict[str, str] = {}
+
+
 def section_collation(
     report: Report, database: str, rows: Sequence[dict[str, str]], strict: bool
 ) -> None:
@@ -1054,6 +1489,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="PATH",
         help="write a sample artifact covering every combination, then exit",
     )
+    parser.add_argument(
+        "--rows",
+        type=int,
+        default=0,
+        metavar="N",
+        help="with --make-sample: add N realistic rows, for throughput measurement",
+    )
     args = parser.parse_args(argv)
 
     if not args.contract.exists():
@@ -1066,7 +1508,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     contract = json.loads(args.contract.read_text(encoding="utf-8"))
 
     if args.make_sample:
-        written = make_sample_artifact(args.make_sample, contract)
+        written = make_sample_artifact(args.make_sample, contract, max(0, args.rows))
         print(f"wrote {args.make_sample}: {written} rows")
         return 0
 
@@ -1095,6 +1537,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if app is not None:
         if args.artifact:
             rows = section_artifact(report, app, args.artifact)
+            section_import(report, contract, args.artifact, app)
         if args.csv:
             section_csv(report, app, args.csv, rows)
         if args.xlsx:
@@ -1105,6 +1548,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report.start("artifact")
         _columns, rows = read_artifact(args.artifact)
         report.check(bool(rows), f"artifact {args.artifact.name} holds rows", f"{len(rows)} rows")
+        section_import(report, contract, args.artifact, None)
         section_projection(report, contract, rows, args.csv, args.xlsx)
     if args.upstream:
         section_drift(report, args.upstream)

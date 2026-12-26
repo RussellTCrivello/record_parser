@@ -778,11 +778,19 @@ datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra
 - **Artifact schema.** `frappe_import(row_id INTEGER PRIMARY KEY,
   source_record_id, source_path, source_line, entry_id, naming_series, type,
   url_name, domain_name, email_address, username, phone, password,
-  ipv4_or_ipv6, unknown)` with index
-  `idx_frappe_import_source(source_record_id, source_path, source_line)`,
-  plus `import_skipped(skip_id, source_record_id, reason)` and
-  `organize_summary(key, value)`. `entry_id` and `naming_series` are left
-  empty so Frappe assigns them.
+  ipv4_or_ipv6, unknown)`, plus `import_skipped(skip_id, source_record_id,
+  reason)` and `organize_summary(key, value)`. `entry_id` and `naming_series`
+  are left empty so the app assigns them. `row_id` is dense (1..N) because the
+  app reads and commits in that order and uses it as a resume point.
+- **Provenance.** `source_path` is the stored value from the vault: an
+  `hmac:<hex>` keyed identifier by default, a plaintext path only for a vault
+  scanned with `--keep-source-paths`. `source_record_id` and `source_line` are
+  the vault's own. Nothing in the artifact is re-derived here.
+- **The artifact carries no secondary index and uses 16 KiB pages.** The app
+  reads it with one `SELECT … WHERE row_id > ? ORDER BY row_id` pass, which is a
+  rowid range scan; indexing the provenance columns measured 19.5% larger files
+  and no faster scan. `PRAGMA integrity_check` passes, there is no `-wal`/`-shm`
+  sidecar, and the file opens read-only.
 - **Row contract.** A row is produced only when the record has a password
   **and** at least one login identifier (email address, username, or phone).
   Everything else becomes an `import_skipped` row with one of these reasons:
@@ -863,9 +871,24 @@ datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra
 
 #### Getting the artifact into the app
 
-The artifact is SQLite; the Frappe `Datavault` app is not. It runs on MariaDB or
-PostgreSQL, refuses SQLite at installation, and takes bulk data only through Data
-Import (CSV/XLS/XLSX). Two tools close that gap:
+The Frappe `Datavault` app (2.1.0+) reads this artifact directly through
+`datavault.db_import`, one read-only connection and one commit per batch, with
+every row validated by the app's own import provider:
+
+```bash
+bench --site <site> execute datavault.db_import.import_database \
+  --kwargs "{'source_path': '/srv/datavault/import.sqlite', 'import_type': 'insert', 'batch_size': 5000, 'background': True}"
+```
+
+Use `batch_size` 5000 (the app's cap) rather than its default 500, `background`
+so a dropped session cannot interrupt a long load, and `start_after` to resume at
+the last reported `row_id`. Reading the artifact costs about 2 µs per row, so its
+share of an import is negligible; [docs/FRAPPE_COMPATIBILITY.md](docs/FRAPPE_COMPATIBILITY.md)
+has the measurements.
+
+The app still cannot *host* SQLite — its site database is MariaDB or PostgreSQL,
+and SQLite is refused at installation — so sites older than 2.1.0 take data
+through Data Import (CSV/XLS/XLSX). Two tools cover that fallback:
 
 ```text
 python .\tools\organize_to_import.py --artifact .\import.sqlite --csv .\import.csv --xlsx .\import.xlsx

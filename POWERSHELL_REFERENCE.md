@@ -272,7 +272,7 @@ Success prints
 The artifact contains `frappe_import` (columns `row_id`, `source_record_id`,
 `source_path`, `source_line`, `entry_id`, `naming_series`, `type`,
 `url_name`, `domain_name`, `email_address`, `username`, `phone`, `password`,
-`ipv4_or_ipv6`, `unknown`, plus index `idx_frappe_import_source`),
+`ipv4_or_ipv6`, `unknown`; no secondary index, 16 KiB pages),
 `import_skipped` (`skip_id`, `source_record_id`, `reason`) and
 `organize_summary` (`key`, `value`). A row is produced only when the record
 has a password and at least one login identifier; no cell ever holds a joined
@@ -286,6 +286,9 @@ size and the row count — 400,000 records peak at 158 MiB. Rows stream into a
 staging file (batched) and the destination is replaced only after the artifact
 is complete and fsynced. On Unix the
 artifact is created owner-only (`0600`) because it holds plaintext passwords.
+The file is what the Frappe `Datavault` app (2.1.0+) imports directly:
+`bench --site <site> execute datavault.db_import.import_database --kwargs
+"{'source_path': '<path>', 'import_type': 'insert', 'batch_size': 5000}"`.
 The command prints counts and reasons only — never a value. Exit codes: `0`
 success, `1` vault cannot be opened or artifact cannot be written, `2` invalid
 option value.

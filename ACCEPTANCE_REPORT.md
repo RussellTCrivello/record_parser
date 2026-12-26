@@ -368,7 +368,7 @@ dependencies**).
 | Full suite | `cargo test --offline` | **69 passed**, 0 failed (49 unit + 2 migration + 16 regression + 2 report) |
 | Warning surface | `cargo check --offline --all-targets` | 0 warnings |
 | Type table vs Frappe | `type_table()` compared to `TYPE_FIELDS` | **56/56** names, field tuples, and order identical (pinned by `type_table_matches_frappe_config`) |
-| Schema | `sqlite3 <FILE> ".schema frappe_import"` (via a Python `sqlite3` shim — no `sqlite3` CLI in this sandbox) | 15 columns in contract order + `idx_frappe_import_source` |
+| Schema | `sqlite3 <FILE> ".schema frappe_import"` (via a Python `sqlite3` shim — no `sqlite3` CLI in this sandbox) | 15 columns in contract order + `idx_frappe_import_source` *(the index is gone as of the 2026-12-26 addendum)* |
 | Row contract | e2e `organize_prepares_frappe_import` | every row keeps a password and one identifier; no cell holds the joiner; no-password line in `import_skipped` with reason `missing_password` |
 | Multi-value explosion | e2e (two emails → two rows) and unit tests | Pass |
 | Cap reporting | e2e `organize_caps_expansions` (planned 4, cap 2), unit `plan_caps_expansions_and_reports_the_remainder` (planned 12, cap 4) | Rows capped, `capped_rows`/`capped_records` exact |
@@ -433,7 +433,7 @@ batches of 10,000 instead of being accumulated in memory.
 | Withheld passwords *(superseded)* | e2e `organize_never_imports_a_withheld_password` (`--no-store-secrets` vault) | 0 rows, `password_not_stored=2`, hint printed, artifact free of `[REDACTED]`. Superseded by the third-pass addendum: the test is now `organize_imports_placeholder_text_verbatim` and both rows are imported |
 | Vault unchanged | e2e `organize_leaves_the_vault_unchanged` | Table counts, record sums, meta and integrity identical before/after; artifact provenance matches the vault's stored paths and lines |
 | No values printed | e2e `organize_prints_no_values_under_any_flag` | Six flag variants (incl. `--extra-as-unknown`, `--type`, `--max-expansions`, `--dry-run`, `--quiet`) leak nothing; `--quiet` prints nothing; every `organize_summary` value is a count or fixed token; a filter matching nothing still yields a valid empty artifact |
-| Artifact health | e2e `organize_artifact_is_a_healthy_usable_database` | `PRAGMA integrity_check` = ok, no FK violations, `EXPLAIN QUERY PLAN` uses `idx_frappe_import_source`, skip reasons are a closed set, all three tables/columns exact |
+| Artifact health | e2e `organize_artifact_is_a_healthy_usable_database` | `PRAGMA integrity_check` = ok, no FK violations, `EXPLAIN QUERY PLAN` uses `idx_frappe_import_source` *(superseded: the plan is now a rowid range scan — see the 2026-12-26 addendum)*, skip reasons are a closed set, all three tables/columns exact |
 | Batching | unit `batched_writes_keep_every_row` (10,005 rows, crosses the batch boundary) | Every row written, `row_id` contiguous, skip rows preserved |
 
 ### Scale and memory A/B (release build, 2-vCPU sandbox, 3.9 GiB RAM)
@@ -856,3 +856,62 @@ URL processing including malformed and IDN inputs (4, 5), identifier
 classification including international telephony (6), password losslessness
 (7), duplicate detection at five levels without merging (9), schema conformance
 (10), streaming (11), and all tests passing (15).
+
+---
+
+## Addendum — 2026-12-26: the artifact is what the app imports, and the browser page is gone
+
+Branch `arena/0ead5255-record-parser`, branched from `f63f2d8` (PR #18). Two
+decisions changed the shape of the deliverable; everything above that they
+contradict is marked *superseded* in place.
+
+**1. The consuming app now reads this SQLite file directly.** Upstream
+`josuecano22222-rgb/Datavault` at `26d2aee` (app 2.1.0) added
+`datavault/db_import.py` and `datavault/db_import_contract.py`: one read-only
+connection (`mode=ro`, `PRAGMA query_only=ON`), paged
+`SELECT <15 columns> FROM frappe_import WHERE row_id > ? ORDER BY row_id`, one
+commit per batch, every row through the app's own import provider. The artifact
+is therefore the *primary* import path, not staging for a spreadsheet; the CSV/
+XLSX projection stays as the fallback for sites older than 2.1.0.
+
+Evidence (`python3 tools/verify_frappe_compat.py --upstream <checkout> --artifact
+…`): **360 checks, 0 failed** on a 200,074-row artifact and **359, 0 failed** on
+the 74-row sample (359 with every section, 379 on a 50,000-row artifact with the
+CSV and XLSX sections too). The new `import` section (24 checks) asserts the table name,
+that our 15 columns are the reader's `ARTIFACT_COLUMNS` in order, `row_id`
+declared `INTEGER`, `PRAGMA integrity_check`, no journal/WAL sidecar, the
+reader's exact query, its plan (`SEARCH … USING INTEGER PRIMARY KEY (rowid>?)`,
+no sort), its `COUNT/MIN/MAX` cost, dense row ids for `start_after`, our mirror
+of `row_to_import` against the app's on every sampled row, a `chmod 0444` copy,
+throughput, and the batch-size knob. Two findings are now asserted: a column the
+reader selects but the artifact lacks arrives as its *own name* (SQLite resolves
+an unresolvable double-quoted identifier as a string literal), so
+`REQUIRED_COLUMNS` alone would not catch a missing provenance column; and the
+reader's `SELECT` lists all 15, so the three provenance columns are mandatory in
+practice whatever the contract calls optional.
+
+**2. The artifact's layout is tuned for that read.** `src/organize.rs` sets
+`PRAGMA page_size=16384` before the first table and no longer creates
+`idx_frappe_import_source`. Measured on a 200,074-row corpus: 4 KiB + index
+46.06 MB, 4 KiB without 37.35 MB, 16 KiB with index 45.76 MB, **16 KiB without
+37.09 MB** — the index alone costs 18.7%, pages 0.7%; the read runs at
+481,320 rows/s against 491,797 rows/s (noise) with the same rowid range scan, and
+only `COUNT(*)` prefers the index (6.0 ms against 2.1 ms). Throughput of the
+reader on the shipped layout: **466,459 rows/s, 2.14 µs per row**.
+
+**3. The browser page is removed.** `web/`, `vendor/oracle/`,
+`tools/patch_oracle.py`, `tools/audit_js_engine.mjs`,
+`tests/fixtures/js_engine_cases.json` and `docs/JS_ENGINE_AUDIT.md` are deleted.
+The recogniser is Rust; the behaviour those audits helped establish is asserted
+in `src/recognize.rs` and by the battery, and the app's rules stay pinned by
+`tests/fixtures/frappe_parity.tsv` (a fixture, not a second engine). Battery
+`REVISION = 9`.
+
+**4. What is not verified here.** No Rust toolchain in this environment, so
+`cargo test` and the release build are the user's run; the changed
+`src/organize.rs` is covered by the updated unit test
+(`secondary_indexes == 0`, `page_size == 16384`) and by the fixture-level audit
+above. No real bench site was created: the reader and provider are the app's own
+code, but site permissions, the long queue and `bench migrate` state are outside
+this record.
+

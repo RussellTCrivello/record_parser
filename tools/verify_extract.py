@@ -33,7 +33,7 @@ import time
 
 # Bumped whenever the report changes: a pasted run can then be attributed to
 # the script that produced it, which is not otherwise possible.
-REVISION = 8
+REVISION = 9
 
 CHECKS = 0
 FAILURES: list[str] = []
@@ -541,14 +541,18 @@ def section_read_purity(corpus: Corpus) -> None:
 def section_frappe_compat(corpus: Corpus) -> None:
     """The Frappe "Datavault" app must accept what `organize` produces.
 
-    `datavault organize` exists to feed that app, and the app reads spreadsheets,
-    never SQLite.  This stage proves the contract offline (headers, labels, the
-    56 types, the 140-character limit, the CSV/XLSX conventions, and the promise
-    that the artifact is refused rather than altered) against the committed
-    fixture, and runs the whole artifact -> CSV/XLSX -> read-back chain on a
-    sample that covers every combination type.  With a checkout of the app
-    (DATAVAULT_UPSTREAM=...) the same script also runs the app's own analyzer
-    over the sample; without one it says so instead of pretending.
+    `datavault organize` exists to feed that app.  Since app 2.1.0 the app reads
+    our artifact directly (`datavault/db_import.py`), so this stage proves two
+    contracts against the committed fixture: the SQLite one (table, the 15
+    columns in the reader's order, an INTEGER `row_id`, a read-only open, dense
+    row ids, the reader's paged query and its plan) and the older
+    spreadsheet one (headers, labels, the 56 types, the 140-character limit, the
+    CSV/XLSX conventions, and the promise that the artifact is refused rather
+    than altered).  It then runs the whole artifact -> CSV/XLSX -> read-back chain
+    on a sample that covers every combination type.  With a checkout of the app
+    (DATAVAULT_UPSTREAM=...) the same script also runs the app's own analyzer and
+    its own row projection over the sample; without one it says so instead of
+    pretending.
     """
 
     section("stage 17: Frappe Datavault import compatibility")
@@ -589,6 +593,11 @@ def section_frappe_compat(corpus: Corpus) -> None:
         "--csv", csv_file, "--xlsx", xlsx_file,
     ])
     check(code == 0, "every row and cell survives the conversion", (err or out).strip()[-300:])
+    check("import" in out, "the artifact is checked against the app's database reader",
+          out.strip()[-200:])
+    total = re.search(r"^\s*import\s+(\d+) checks, (\d+) failed", out, re.MULTILINE)
+    check(bool(total) and int(total.group(2)) == 0,
+          "the database-reader section reports no failures", out.strip()[-200:])
 
     # 3. A cell the writer must protect, and a row it must refuse.
     with open(csv_file, "rb") as handle:
@@ -610,59 +619,6 @@ def section_frappe_compat(corpus: Corpus) -> None:
             "stage 17: the app's own analyzer (set DATAVAULT_UPSTREAM to a checkout of "
             "https://github.com/josuecano22222-rgb/Datavault)"
         )
-
-
-def section_oracle_audit() -> None:
-    """Run the browser-engine audit as information, never as a battery failure.
-
-    Two builds are measured: the vendored baseline (engine 2.0.0) and the derived
-    build (`web/`, 2.1.0) that fixes the defects recorded in
-    docs/JS_ENGINE_AUDIT.md.  Their divergences belong in the same report -- but
-    they are not this engine's failures, and folding them into the pass/fail
-    count would make the Rust result ambiguous.  The stage therefore only prints
-    what it found.
-    """
-    section("oracle audit: browser engine vs contract (informational)")
-    node = shutil.which("node")
-    script = os.path.join(ROOT, "tools", "audit_js_engine.mjs")
-    if not node:
-        note("skipped    node is not on PATH")
-        return
-    if not os.path.exists(script):
-        note("skipped    tools/audit_js_engine.mjs is missing")
-        return
-    builds = [
-        ("baseline 2.0.0", os.path.join("vendor", "oracle", "CredExtract_Pro_Advanced.html")),
-        ("build 2.1.0", os.path.join("web", "CredExtract_Pro_2.1.0.html")),
-    ]
-    for label, relative in builds:
-        path = os.path.join(ROOT, *relative.split("/"))
-        if not os.path.exists(path):
-            note(f"{label:14} missing    {relative}")
-            continue
-        code, out, err = run([node, script, "--engine", path], cwd=ROOT)
-        summary = {}
-        for line in out.splitlines():
-            m = re.match(r"\s{2}(cases|records|invariants|self-check|duplicate|result)\s+(.*)$", line)
-            if m:
-                summary[m.group(1)] = m.group(2).strip()
-        if not summary:
-            note(f"{label:14} no report  {(err.strip().splitlines() or ['the audit printed nothing'])[-1]}")
-            continue
-        cases = summary.get("cases", "")
-        count = re.search(r"^(\d+)", cases)
-        passed = re.search(r"passed (\d+)", cases)
-        failed = re.search(r"failed (\d+)", cases)
-        violations = re.search(r"^(\d+)", summary.get("invariants", ""))
-        note(
-            f"{label:14} {count.group(1) if count else '?'} cases: "
-            f"{passed.group(1) if passed else '?'} passed, "
-            f"{failed.group(1) if failed else '?'} failed, "
-            f"{violations.group(1) if violations else '?'} invariant violation(s)  ->  "
-            f"{summary.get('result', '?')}"
-        )
-    note("verdict       baseline keeps its recorded defects; the 2.1.0 build is the fixed one")
-    note("docs          docs/JS_ENGINE_AUDIT.md explains every divergence and every fix")
 
 
 def section_structures(corpus: Corpus) -> None:
@@ -1209,7 +1165,6 @@ def main() -> int:
             section_stress(corpus, args.stress)
         section_read_purity(corpus)
         section_frappe_compat(corpus)
-        section_oracle_audit()
     finally:
         if args.keep:
             print(f"\nkept: {corpus.dir}")
