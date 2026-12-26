@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **`datavault organize` and every organizer test failed on Windows with
+  `Access is denied. (os error 5)`.** The artifact's final flush opened the
+  finished staging file read-only and called `sync_all`, which is
+  `FlushFileBuffers` on Windows — a call the OS refuses on a handle without
+  write access. The file is now opened for write (no truncation, no
+  modification) before the flush. This was the single cause of all 13 open
+  Windows failures: the three `organize` unit tests and the ten
+  `regression_e2e` organizer tests, which the battery reported as a serial
+  re-run too, proving it was not test isolation.
+- The `batched_writes_keep_every_row` unit test now drops its diagnostic
+  connection before removing its temporary directory: Windows will not delete a
+  directory that still has an open handle, so the cleanup silently failed there.
+- The verification battery no longer prints `origin/main up to date` twice when
+  the checkout is on `main`, and it names the platform rule behind a Windows
+  failure (`os error 5` -> open handle / `FlushFileBuffers`, `os error 32` ->
+  file in use) instead of leaving it as a bare error code. `REVISION = 5`.
+
+### Added
+
+- `tools/audit_js_engine.mjs` — differential conformance audit that runs the
+  vendored browser engine (`vendor/oracle/CredExtract_Pro_Advanced.html`) in a
+  `vm` context over `tests/fixtures/js_engine_cases.json`. It checks structural
+  invariants on every record (one identifier, verbatim originals, no invented
+  URL parts or domains, no identifier absorbed into a password, closed status
+  vocabulary, every line accounted for), then the case expectations, then the
+  engine's own `verifyIntegrity`, then duplicate semantics. stdlib only, no
+  network, exit code 1 on any divergence.
+- `docs/JS_ENGINE_AUDIT.md` — the first audit's findings: 33 cases, 14 pass, 19
+  fail, reduced to five named defects with one-line reproductions and fix
+  pointers, plus what the browser engine does better (PSL reasoning, domain
+  reasons, `source_format` labels, chunk streaming).
+- `vendor/oracle/` — the browser engine kept as a versioned oracle, with
+  provenance and a SHA-256, pinned `-text` in `.gitattributes` so the bytes the
+  audit evaluates are the bytes everyone else evaluates.
+
 ### Added
 
 - `tools/verify_extract.py`, third pass (attribution): the report now stamps
