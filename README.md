@@ -123,7 +123,7 @@ summary, and the scan still exits 0. The full table and edge cases are in
 
 ## Commands
 
-All 19 subcommands of `datavault` (`datavault <command> --help` prints the
+All 20 subcommands of `datavault` (`datavault <command> --help` prints the
 complete flag list and defaults for each):
 
 | Command | Purpose |
@@ -135,6 +135,8 @@ complete flag list and defaults for each):
 | `control` | Pause, resume, or cancel a running job (`--job ID`) |
 | `search` | Metadata search, or ripgrep-style original-content search (`--pattern`) |
 | `export` | On-demand CSV/XLSX export (filters, `--columns`, `--redact`, `--prune`) |
+| `organize` | Prepare recognized records as a Frappe "Datavault" import SQLite file (`--output`, `--type`, `--max-expansions`, `--extra-as-unknown`, `--dry-run`) |
+| `extract` | Classify raw text files into structured JSON Lines (`--output`, `--valid-only`, `--rejects-output`, `--keep-unclassified`, `--record-limit`, `--max-line-bytes`) |
 | `verify` | Verify database, archive blocks, and source references (`--integrity`) |
 | `stats` | Measured storage accounting (`--storage-breakdown`, `--json`, `--persist`) |
 | `report` | Analytics and data-quality report (`--format` text, JSON, Markdown, or CSV; `--output`; `--persist`) |
@@ -194,6 +196,80 @@ password_hash, password, metadata, unknown
 ```
 
 Only categories present in the result are included. Every category gets exactly one uniquely-named column: when a record contains several values of the same category (two URLs, three emails, ...), they are joined into that category's single cell with ` | ` (exact duplicates collapse to one) instead of spilling into `url_2`-style overflow columns. Sensitive values are exported exactly as stored unless `--redact` is given. Use `--columns` to select a subset; legacy overflow names such as `url_2` are folded back to their category, and `--columns fields` explicitly requests the combined field list.
+
+## Frappe "Datavault" import
+
+`datavault organize --output <FILE>` turns indexed records into a new SQLite
+file the Frappe `Datavault` app imports directly; the vault itself is never
+modified. The file holds `frappe_import` (one row per credential, columns
+`row_id, source_record_id, source_path, source_line, entry_id, naming_series,
+type, url_name, domain_name, email_address, username, phone, password,
+ipv4_or_ipv6, unknown` and index `idx_frappe_import_source`),
+`import_skipped` (records that could not become a row, with a reason), and
+`organize_summary` (counts for auditing).
+
+Multi-value fields explode into one row per value — two emails produce two
+rows, never a joined cell — and `--max-expansions` caps that per record with
+the capped rows reported. A row exists only if it has a password and at least
+one login identifier (email address, username, or phone); records without one
+go to `import_skipped` with `missing_password` / `missing_identifier`. Values are
+imported verbatim: a password that is literally `[REDACTED]` is imported as
+that text, and a vault scanned with `--no-store-secrets` imports its
+`[REDACTED]` placeholders the same way. `type` is one of the 56 Frappe combination names when the populated
+fields match exactly, and stays empty (Frappe infers the type) when they do not. The artifact is written
+through a staging file in batches (flat memory for any vault size) and renamed
+into place, so a failed run never damages an existing output file, and
+`--dry-run` writes nothing. On Unix the artifact is
+created owner-only (`0600`) because it holds plaintext passwords. Values are
+never printed: the summary reports counts and reasons only.
+
+```sh
+datavault organize --output import.sqlite --classification PASSWORD --max-expansions 16
+```
+
+## Structured extraction (JSON Lines)
+
+`datavault extract <PATH>... --output <FILE>` reads files you name — no vault is
+opened or created — and writes one JSON object per line. Each record is
+classified into one of six primary structures (`URL_EMAIL_PASSWORD`,
+`EMAIL_PASSWORD`, `URL_PHONE_PASSWORD`, `PHONE_PASSWORD`,
+`URL_USERNAME_PASSWORD`, `USERNAME_PASSWORD`) or `UNCLASSIFIED`, with labelled
+forms (`URL=… | EMAIL=… | PASS=…`) parsed by meaning.
+
+Every record carries at most one identifier (email XOR phone XOR username);
+when several appear the record is kept whole and marked `NEEDS_REVIEW` rather
+than one being picked. URLs are decomposed into `url_original` (exact),
+`url_normalized`, `hostname`, `domain`, `subdomain`, `scheme`, `port`, `path`,
+`query`, `fragment` — the registrable domain comes from a vendored Public
+Suffix List snapshot and stays `null` when it cannot be determined, so nothing
+is ever inferred. Passwords are opaque and lossless: every byte after the
+separator is preserved, including spaces and any `:`, `;`, `|` or `=` inside
+it, and a delimiter a password had to absorb is disclosed with a note. Records are never merged and the artifact is verified by reading it back before
+the run reports `verified=ok`. `python3 tools/verify_extract.py` exercises the
+whole engine (400 checks: the six structures, every delimiter, the URL and
+identifier matrices, noise harmonisation, disposition, the five duplicate
+levels, CRLF/BOM/non-UTF-8/overlong input, schema conformance, determinism and a
+streaming run at scale) and prints a single pass/fail report.
+
+Real dumps are noisy, so the engine harmonises each line before judging it: row
+numbers (`42. `, `[7] `, `Row 12: `, `123|`), timestamps, log levels, bullets,
+wrappers and trailing debris are enumerated as candidate readings, each one is
+parsed, and the best wins — with every removal named in `validation_notes` and
+the original line kept in `raw_record`. A line that already parses is never
+rewritten. Lines that are not credentials at all (prose, log messages, lone
+URLs, bare emails, IP lists) are not records: they are counted by reason and
+written to a rejects artifact beside the output (`records.rejects.jsonl`), so
+the main artifact holds only records and nothing is lost.
+
+```sh
+datavault extract ./dump.txt --output records.jsonl
+datavault extract ./corpus --output records.jsonl --valid-only --no-duplicate-scan
+# complete stream, nothing separated out
+datavault extract ./corpus --output records.jsonl --keep-unclassified
+```
+
+Peak memory does not grow with the input: 4,000,000 records stream in 34 s at
+6 MiB RSS (release build).
 
 ## Worker pipeline and job control
 
@@ -256,6 +332,15 @@ datavault is built to use the hardware it runs on:
 - **Search** — metadata search decrypts field dictionaries in chunks and issues
   one grouped query per chunk; content search fans out across rayon workers
   with context and redaction applied only to printed lines.
+- **Organize** — the vault is streamed in `id`-ordered keyset pages (no
+  `OFFSET` re-walks), a reader thread fills the next page while the current one
+  is planned and inserted, and rows go into the staging artifact in 10,000-row
+  transactions built with `journal_mode=OFF`/`synchronous=OFF` so the build is
+  not fsync-bound; the completed file is fsynced and renamed once, so a crash
+  never exposes a partial artifact. Measured on a 2-vCPU sandbox: 200,000
+  records / 260,250 rows in 5.7 s at 117 MiB peak (was 7.9 s / 410 MiB), and
+  400,000 records / 520,368 rows in 10.3 s at 158 MiB (was 15.5 s / 806 MiB) —
+  byte-identical artifacts either way.
 - **Verify** — integrity checks hash chunks and DEFLATE streams in parallel.
 - **Export** — row/cell rendering and sheet XML generation run across cores;
   output order is preserved byte-for-byte.

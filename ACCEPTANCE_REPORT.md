@@ -1,6 +1,8 @@
 # DataVault — Final Acceptance Report
 
-- **Branch / HEAD:** `arena/5e34b5b6-record-parser` @ `6baca40` (linear history:
+- **Current HEAD (this pass):** branch `arena/ad1a88d6-record-parser` @ `5f3f0d6`
+  (see the dated addenda at the end; the sections below record the original pass).
+- **Branch / HEAD of the original pass:** `arena/5e34b5b6-record-parser` @ `6baca40` (linear history:
   `61e0bd3` → `5e9c86c` → `ea3b021` → `5668967` → `2f89306` → `e4a5887` →
   `4f07630` → `2f1ed0e` → `6baca40`). Commit `5e9c86c` was never rewritten.
 - **Full detail source:** `ENGINEERING_CHECKPOINT.md` (per-stage evidence).
@@ -331,3 +333,526 @@ universal speedup or a controlled optimization study. The report median is
 based on five runs; no baseline report timing exists because the command is
 new in v2.
 
+## Addendum — 2026-12-26 `datavault organize` (Frappe import artifact)
+
+### Starting state (differs from the task brief)
+
+The brief described `src/organize.rs`, `mod organize;` in `src/main.rs`, and
+`datavault/datavault_config.py` as already present. None of the three existed
+in this checkout (`git ls-files` has no `organize` path, and the crate is
+`datavault 2.0.0`, schema v5). The organizer was therefore written from
+scratch, and the type table was verified against the Frappe app's
+authoritative `TYPE_FIELDS` in `datavault/datavault_config.py` from the
+`Datavault` Frappe app repository rather than a local copy.
+
+### Sandbox build environment
+
+`/tmp` is wiped between sessions, so the offline toolchain from
+`BUILD_RECIPE.md` was rebuilt: `rustc-bin`, `rustc-bin-driver`, and
+`rustc-bin-llvm` 1.101.0 wheels from PyPI (`rustc 1.101.0`, `cargo 1.101.0`)
+plus `python3 vendor_offline.py` (69 crates from GitHub codeload,
+`ALL VENDORED: 69`). One adjustment was needed for the vendored sources: the
+GitHub source of `crossbeam-utils 0.8.23` / `crossbeam-epoch 0.9.21` enables
+the optional `atomic-maybe-uninit` feature, so that crate was vendored too
+(`taiki-e/atomic-maybe-uninit` v0.3.4). Cargo therefore wanted to rewrite
+`Cargo.lock`; the committed lockfile is left unchanged (the dependency graph
+of the crate itself is untouched and still has **no new runtime
+dependencies**).
+
+### Verification results
+
+| Check | Command | Result |
+|---|---|---|
+| Build | `cargo build --offline` | Pass, 0 warnings |
+| Organizer unit tests | `cargo test --offline --bin datavault organize` | **11 passed**, 0 failed |
+| Full suite | `cargo test --offline` | **69 passed**, 0 failed (49 unit + 2 migration + 16 regression + 2 report) |
+| Warning surface | `cargo check --offline --all-targets` | 0 warnings |
+| Type table vs Frappe | `type_table()` compared to `TYPE_FIELDS` | **56/56** names, field tuples, and order identical (pinned by `type_table_matches_frappe_config`) |
+| Schema | `sqlite3 <FILE> ".schema frappe_import"` (via a Python `sqlite3` shim — no `sqlite3` CLI in this sandbox) | 15 columns in contract order + `idx_frappe_import_source` |
+| Row contract | e2e `organize_prepares_frappe_import` | every row keeps a password and one identifier; no cell holds the joiner; no-password line in `import_skipped` with reason `missing_password` |
+| Multi-value explosion | e2e (two emails → two rows) and unit tests | Pass |
+| Cap reporting | e2e `organize_caps_expansions` (planned 4, cap 2), unit `plan_caps_expansions_and_reports_the_remainder` (planned 12, cap 4) | Rows capped, `capped_rows`/`capped_records` exact |
+| Atomic replacement | e2e `organize_replaces_output_atomically` (read-only output directory) | Exit non-zero, previous file **byte-identical**, `PRAGMA integrity_check` still `ok`, no staging file left behind; a later run replaces the file wholesale (fresh `row_id`s, new row count) |
+| Dry run | e2e `organize_dry_run_writes_nothing` | No file and no directory content created; counts reported |
+| Exit codes | manual + e2e | success `0`; missing vault `1`; unknown `--type` `2`; `--max-expansions 0` `2` |
+| No values printed | e2e assertions on stdout **and** stderr for emails, password, domain, username, phone | Pass |
+| Docs | `organize --help` and root `--help` compared with `COMMAND_REFERENCE.md` blocks | Verbatim match (trailing spaces trimmed, as in the existing blocks) |
+
+### Blocked
+
+`cargo clippy` cannot run in this sandbox: the pip-based toolchain ships
+`rustc`, `cargo`, and `rustdoc` only, and `clippy-driver` is not distributed
+on PyPI (`static.rust-lang.org` and `crates.io` are unreachable). The
+substitute used here is a zero-warning `cargo check --offline --all-targets`
+plus a manual pass for common lints in `src/organize.rs`. Run
+`cargo clippy --all-targets` on a host with a full toolchain before release.
+
+## Addendum — 2026-12-26 (second pass): hardening of `datavault organize`
+
+Two defects were found by probing the shipped behaviour and then fixed; the
+whole feature was re-verified with mutation testing, a stricter lint pass, a
+release-mode suite, and a scale A/B against the previous commit.
+
+### Defects found and fixed
+
+1. **`[REDACTED]` could be imported as a password.** *(Superseded by the
+   addendum below: this filtering was removed at the owner's request — values
+   are now imported verbatim, and only the password/identifier contract can
+   produce a skip.)* A vault scanned with
+   `--no-store-secrets` returns the placeholder `[REDACTED]` for sensitive
+   values, and the organizer wrote it into `frappe_import.password` — Frappe
+   would have created entries whose password is the literal string. Now a
+   withheld password makes the record an `import_skipped` row with reason
+   `password_not_stored` (the summary prints a hint to rescan with
+   `scan --force`), and a withheld non-password value is dropped and counted
+   as `rejected_value_redacted`.
+2. **A legitimate value containing `" | "` aborted the run.** A `debug_assert`
+   that guarded "no joined cells" fired on any password that itself contains
+   the export joiner (`password=aa | bb` → exit 101). The assertion is gone;
+   the organizer never joins values, so a single source value is preserved
+   verbatim (pinned by `cells_hold_one_source_value_even_when_it_contains_the_joiner`).
+
+Two robustness gaps were closed at the same time: replacing a transiently
+locked destination is now retried (eight attempts, mirroring `export`), a
+locked destination keeps the finished artifact and names it in the error
+instead of deleting it, and staging files left by an interrupted run are swept
+by the next successful run. Rows now stream into the staging database in
+batches of 10,000 instead of being accumulated in memory.
+
+### Verification results
+
+| Check | Command | Result |
+|---|---|---|
+| Build (debug/release) | `cargo build --offline`, `cargo build --offline --release` | Pass, 0 warnings |
+| Organizer unit tests | `cargo test --offline --bin datavault organize` | **16 passed** |
+| Full suite (debug) | `cargo test --offline` | **78 passed** (54 unit + 2 migration + 20 regression + 2 report) |
+| Full suite (release) | `cargo test --offline --release` | **78 passed** at the time. Not reproducible in this sandbox on any commit, this one included — see the third-pass addendum's note on the two pre-existing timing tests |
+| Strict lint proxy | `cargo check --all-targets` with `unused_qualifications`, `trivial_casts`, `trivial_numeric_casts`, `single_use_lifetimes`, `elided_lifetimes_in_paths`, `variant_size_differences`, `unused_import_braces` | 0 warnings in `src/organize.rs` and `tests/regression_e2e.rs` |
+| Type table | `type_table()` vs the Frappe app's `TYPE_FIELDS` | 56/56 identical, plus a round trip over **all 56 types** in both directions (derive and force/prune): `every_frappe_type_derives_and_prunes` |
+| Mutation testing (non-vacuity) | four deliberate regressions, each reverted | M1 import `[REDACTED]` → 1 unit + 1 e2e fail *(the M1 mutation is now the shipped behaviour; see the third-pass addendum)*; M2 join multi-values → 5 unit + 2 e2e fail; M3 ignore `--max-expansions` → 1 unit + 1 e2e fail; M4 drop the staging file → 1 unit + 2 e2e fail |
+| Withheld passwords *(superseded)* | e2e `organize_never_imports_a_withheld_password` (`--no-store-secrets` vault) | 0 rows, `password_not_stored=2`, hint printed, artifact free of `[REDACTED]`. Superseded by the third-pass addendum: the test is now `organize_imports_placeholder_text_verbatim` and both rows are imported |
+| Vault unchanged | e2e `organize_leaves_the_vault_unchanged` | Table counts, record sums, meta and integrity identical before/after; artifact provenance matches the vault's stored paths and lines |
+| No values printed | e2e `organize_prints_no_values_under_any_flag` | Six flag variants (incl. `--extra-as-unknown`, `--type`, `--max-expansions`, `--dry-run`, `--quiet`) leak nothing; `--quiet` prints nothing; every `organize_summary` value is a count or fixed token; a filter matching nothing still yields a valid empty artifact |
+| Artifact health | e2e `organize_artifact_is_a_healthy_usable_database` | `PRAGMA integrity_check` = ok, no FK violations, `EXPLAIN QUERY PLAN` uses `idx_frappe_import_source`, skip reasons are a closed set, all three tables/columns exact |
+| Batching | unit `batched_writes_keep_every_row` (10,005 rows, crosses the batch boundary) | Every row written, `row_id` contiguous, skip rows preserved |
+
+### Scale and memory A/B (release build, 2-vCPU sandbox, 3.9 GiB RAM)
+
+Same vault, same corpus, artifact byte-identical in structure; peak RSS is
+`getrusage(RUSAGE_CHILDREN).ru_maxrss` of a fresh measurement process.
+
+| Vault | Previous commit `a872807` | This pass (streaming) |
+|---|---|---|
+| 200,000 records → 400,000 rows, 112 MB artifact | 8.39 s, 512 MiB peak | 8.64 s, 405 MiB peak |
+| 500,000 records → 1,000,000 rows, 275 MB artifact | 20.82 s, 1213 MiB peak | 20.38 s, 917 MiB peak |
+
+Peak memory now follows the vault read (`search::query_records`, mandated by
+the task) plus SQLite's page cache, not the number of output rows — the
+artifact row set no longer lives in RAM. A dry run of the 500,000-record vault
+takes 5.9 s for the 200,000-record one and writes nothing.
+
+### Blocked (unchanged)
+
+`cargo clippy` and `cargo fmt` remain unavailable in this sandbox: the pip
+toolchain ships `rustc`, `cargo`, and `rustdoc` only, and neither
+`clippy-driver` nor `rustfmt` is distributed on PyPI (`static.rust-lang.org`
+and `crates.io` are unreachable, and no `rustc-bin-clippy`/`clippy-bin` wheel
+exists). The substitute is the strict rustc lint set above plus a manual
+review; run `cargo clippy --all-targets` and `cargo fmt --check` on a host with
+a full toolchain before release.
+
+## Addendum — 2026-12-26 (third pass): `[REDACTED]` is imported verbatim
+
+The second-pass filter that skipped records whose password was the literal
+string `[REDACTED]` has been **removed at the owner's explicit request**. It
+was also factually wrong for retained data: a source line
+`password=[REDACTED]` is stored with its ciphertext intact
+(`field_dictionary.category = 7 AND ciphertext IS NOT NULL`), and the filter
+discarded a real credential on the strength of its text alone.
+
+Current behaviour: **values are imported exactly as the vault returns them.**
+
+- A password (or email address, username, phone, IP, unknown value) that is
+  literally `[REDACTED]` is written to the artifact as that text, with the
+  normal type derivation and no reject count.
+- A vault scanned with `--no-store-secrets` returns `[REDACTED]` for values it
+  did not retain; those placeholders are now imported verbatim too.
+- `ValueReject::Redacted`, `SkipReason::PasswordNotStored`, the
+  `password_not_stored` summary key, the `rejected_value_redacted` counter and
+  the "rescan with `scan --force`" hint are gone. The only skip reasons remain
+  `missing_password` and `missing_identifier` — the two rules of the Frappe
+  contract (a credential needs a password and a login identifier).
+
+| Check | Command | Result |
+|---|---|---|
+| Unit tests | `cargo test --offline --bin datavault organize` | **16 passed** (`placeholder_text_is_imported_verbatim` replaced the old skip test) |
+| End-to-end | `cargo test --offline --test regression_e2e organize` | **8 passed** (`organize_imports_placeholder_text_verbatim` covers both a retained literal and a `--no-store-secrets` vault: 2 rows imported each, 0 skips) |
+| Full suite | `cargo test --offline` | **78 passed**, 0 failed |
+| Manual check (retention on) | `password=[REDACTED]` → `organize` | 1 row, `password = [REDACTED]`, `type = DOMAIN_EMAIL_PASSWORD`, 0 skips |
+| Manual check (`--no-store-secrets`) | same corpus | 2 rows, `password = [REDACTED]`, 0 skips |
+| Release build | `cargo build --offline --release` | Pass, 0 warnings (1m 20s, fresh target) |
+| Strict lint proxy (final code) | same rustc lint set as the second pass, `--all-targets` | 0 warnings in `src/organize.rs` and `tests/regression_e2e.rs`; the 57 crate-wide hits in other files are byte-identical to base `10d8690` (36 `ingest.rs`, 11 `main.rs`, 6 `stats.rs`, 2 `recognize.rs`, 1 `search.rs`, 1 `pipeline.rs`) |
+| Release suite (known flake) | `cargo test --offline --release` | 76 of 78 pass. `pause_resume_cancel_then_recovery_scan` and `sigkill_interruption_recovers_without_false_success` fail in release, **and fail identically on base `10d8690`** with `--test-threads=1`. Both are pre-existing scan-timing races, unrelated to `organize`: a 24-file corpus finishes in release before the test's 3 s pause window elapses, so the scan reaches `state = 1` (completed) instead of the cancelled state the test asserts. They pass when run in isolation in both trees, and the whole suite passes in debug |
+| Help text | `datavault organize --help` vs `COMMAND_REFERENCE.md` | Identical apart from an invisible trailing space after `datavault-organize` in the real output |
+
+Consequence, stated plainly: the organizer no longer distinguishes a real
+`[REDACTED]` credential from the placeholder of a non-retaining vault — both
+are written as `[REDACTED]`. A Frappe import from a `--no-store-secrets` vault
+will therefore contain placeholder passwords. Rescan with retention on
+(`scan --force`, without `--no-store-secrets`) if exact values are wanted.
+
+## Addendum — 2026-12-26 (fourth pass): upstream parity, full-field verification, streaming
+
+Two asks: verify *every* element (URL, domain, email, username, phone, password,
+IP, unknown) precisely, and make processing fast, memory-flat and scalable.
+
+### 1. Value rules are now pinned to the Frappe app, not to our reading of it
+
+`tools/frappe_parity.py` imports the app's own `datavault_config.py` (with only
+the `_()` translation stubbed), calls `normalize_value`, `lookup_value_key`,
+`get_visible_fields`, `get_irrelevant_fields` and reads `TYPE_FIELDS`, and
+writes `tests/fixtures/frappe_parity.tsv` — 56 type rows, 61 derivation rows,
+112 visibility rows and 399 (field, value) rows covering trimming, Unicode case
+(`İ`, `ß`, `ẞ`, `Σ`), astral characters, the 140-code-point limit at 139/140/141,
+NUL, and 30 IP shapes. The unit test
+`frappe_value_rules_match_the_upstream_app` replays it, so the fixture is the
+contract and any drift fails CI.
+
+It found two real divergences, both fixed:
+
+| Divergence | Upstream | Was | Now |
+|---|---|---|---|
+| `"\u001cabc\u001f"` trimming | `str.strip()` removes U+001C–U+001F | Rust `trim()` kept them | `frappe_trim` matches Python's `str.isspace()` set |
+| IPv6 zone id | `ipaddress.ip_address("fe80::1%eth0")` is valid | rejected (only `std::net` syntax accepted) | RFC 4007 `%zone` accepted; `::1%`, `a%eth%0` and IPv4-with-scope still rejected |
+
+Unchanged and re-verified: 56 types in order with identical field tuples, type
+derivation (sets that match no combination stay empty), forced-type visibility
+(the type's own fields plus the optional `unknown`), password keeps whitespace,
+non-passwords are trimmed, blank is absent, 140 counted in code points, NUL
+rejected, dedupe case-insensitive for domain/email/IP only.
+
+### 2. End-to-end value verification
+
+New e2e tests (22 e2e tests in total, 81 in the suite):
+
+| Test | What it pins |
+|---|---|
+| `organize_copies_every_value_exactly_as_the_vault_holds_it` | Email case (`Alice@Example.COM`), a password containing spaces and the ` \| ` joiner, a padded username (`  ADMIN  ` → `ADMIN`), phone punctuation (`+31 6 1234 5678`), IPv6 text (`2001:db8::1`), a URL with query and fragment, `example.com` domain as the *vault* stores it, and `unknown` with `--extra-as-unknown`; plus no non-password cell ever contains the joiner |
+| `organize_enforces_the_value_length_ceiling` | A 140-character URL is imported, a 141-character one is dropped, the record still produces its row, and `rejected_value_too_long=1` |
+
+### 3. Throughput, memory and scalability
+
+Method: 2-vCPU sandbox, release build, `bench`-style credential corpus (5
+fields per line: url, email, username, password, ip), vaults scanned with
+`--store-secrets`, medians of 3 runs (full) / 2 runs (dry), peak RSS from
+`RUSAGE_CHILDREN` in a fresh process per run, both binaries built from the same
+toolchain (baseline = `0580225`).
+
+| Workload | Baseline | Now | Delta |
+|---|---|---|---|
+| 200k records → 260,250 rows | 7.9 s, 410 MiB | **5.7 s, 117 MiB** | 1.39× faster, 3.5× less memory |
+| 400k records → 520,368 rows | 15.5 s, 806 MiB | **10.3 s, 158 MiB** | 1.50× faster, 5.1× less memory |
+| 200k records, `--dry-run` | 5.9 s, 410 MiB | **3.9 s, 30 MiB** | 1.5× faster, 13× less memory |
+| 400k records, `--dry-run` | — | 7.4 s, 30 MiB | memory flat in records |
+| Artifacts | 170,110,976 B | 170,110,976 B | **byte-identical** (`cmp`), `PRAGMA integrity_check` ok |
+
+The artifact bytes are identical at both scales, so the speedup changes nothing
+observable. What changed:
+
+1. **Keyset paging instead of one materialized result set.** `Filters` gained
+   `after_id` (`r.id > ?`) and `with_duplicates`; `organize` walks the vault in
+   4,096-record pages and turns off the duplicate-fingerprint pass it never
+   reads. `OFFSET` was rejected on purpose: it is quadratic in page count.
+2. **A reader thread with a bounded hand-off.** rusqlite's `Connection` is
+   `Send` but not `Sync`, so the reader owns a second handle to the same vault
+   and pushes pages through a `sync_channel(2)`. Page order is fixed by `id`,
+   so output stays deterministic; memory is bounded by two pages.
+3. **Build-optimized staging database.** `journal_mode=OFF`,
+   `synchronous=OFF`, `temp_store=MEMORY`, `cache_size=64 MiB`,
+   `locking_mode=EXCLUSIVE` — safe because the staging file is scratch space
+   that is never observed; durability comes from one `fsync` of the finished
+   file (plus the parent directory) before the rename, which the previous code
+   already did.
+4. **No per-row clones.** `push_row` takes the planned row by value and the
+   source path as an `Arc<str>`, so a record with many rows allocates its path
+   once.
+
+Rejected after measurement: parallel dictionary decryption with rayon inside
+`query_records` (5.2–5.6 s — slower, both cores were already busy); larger page
+and batch constants (below noise). The remaining time is 85% vault read +
+planning (measured: `--dry-run` 3.9 s of 5.7 s), which is CPU-bound on the
+row decode and value decryption; the cipher and vault schema are out of scope
+here.
+
+### 4. Suite state
+
+`cargo test` → 81 passed (55 unit, 2 migration, 22 regression, 2 report), 0
+failed. `cargo build --release` → 0 warnings. `datavault organize --help` is
+unchanged (no new flags). The two pre-existing release-only timing tests noted
+in the previous addendum are untouched by this pass.
+
+---
+
+## Addendum — 2026-12-26 (third pass): `datavault extract` (structured extraction)
+
+Branch `arena/ad1a88d6-record-parser`. New files: `src/extract.rs`
+(engine + 19 unit tests), `tools/build_psl.py`, `data/public_suffix_list.dat`;
+`src/main.rs` gains `mod extract;` and the `Extract` subcommand;
+`tests/regression_e2e.rs` gains six CLI-level tests.
+
+| Requirement | Class | Evidence |
+|---|---|---|
+| Six primary structures + labelled variations recognised | **Verified Complete** | Unit `six_primary_structures_are_recognised`, `labelled_records_are_parsed_semantically`; e2e `extract_classifies_real_records_end_to_end` asserts the exact `record_type` sequence `URL_EMAIL_PASSWORD, EMAIL_PASSWORD, URL_PHONE_PASSWORD, PHONE_PASSWORD, URL_USERNAME_PASSWORD, USERNAME_PASSWORD, URL_EMAIL_PASSWORD` |
+| Exactly one identifier per record | **Verified Complete** | e2e asserts exactly one of `email`/`phone_original`/`username` is non-null on every record; unit `multiple_identifiers_are_flagged_not_guessed` (`NEEDS_REVIEW`, both values kept) |
+| Full URL decomposition | **Verified Complete** | Unit `url_components_are_separated`, `urls_without_scheme_and_with_ip_hosts`; e2e asserts `domain`/`subdomain`/`port`/`path` per record and that **all ten URL fields are `null`** when the record has no URL |
+| Registrable domain from a maintained PSL, `null` when undeterminable | **Verified Complete** | Unit `domain_extraction_matches_the_specification_examples`, `public_suffix_rules_including_wildcards_and_exceptions` (`*.ck`, `!city.kawasaki.jp`, `co.uk` → `null`), `psl_snapshot_matches_its_provenance` (rule count 10,637 / 326 wildcard / 8 exception, sorted+deduped, A-label only, upstream commit + SHA-256 in the header, `version` == header, 10 spot-checked suffix lengths) |
+| IDN / punycode | **Verified Complete** | Unit `internationalized_hosts_are_punycoded` (`münchen.de` → `hostname` `münchen.de`, `domain` `münchen.de`, `url_normalized` `https://xn--mnchen-3ya.de/login`, `idn_host`), `punycode_matches_rfc3492_vectors` (RFC 3492 vectors) |
+| IPv4/IPv6, nonstandard ports, localhost, invalid port/URL | **Verified Complete** | Unit + CLI: `http://[2001:db8::1]:8080/x` → `hostname 2001:db8::1`, bracketed in `url_normalized`; `http://example.com:99999999/x|bob|pw` → `INVALID`, `invalid_port`, URL preserved; `https:// |a@b.co|pw` → `INVALID`, `invalid_url`, URL preserved; `localhost:3000` → `unresolved_domain` |
+| Passwords opaque and lossless | **Verified Complete** | Unit `passwords_with_embedded_delimiters_survive` (`pa:ss:word`, `pa|ss`, `pa;ss`, `a b c`, `!!!@#$%^&*()`, `"  spaced  "`, `" leading space"`, labelled `" keeps  "`); e2e asserts `p@ss:w0rd` and `pa:ss|word` survive |
+| Standardised 23-key schema (28 emitted, incl. `source_file`, `raw_record`, `duplicate_of`) | **Verified Complete** | `SCHEMA_FIELDS` + `record_json_carries_the_schema_in_order`; `verify_artifact` re-reads the artifact and rejects a missing key or an unknown `identifier_type`; e2e asserts `verified=ok` |
+| Statuses, `review_required`, `validation_notes` | **Verified Complete** | Statuses `VALID`/`VALID_WITH_WARNINGS`/`INVALID`/`NEEDS_REVIEW`/`UNCLASSIFIED` produced and counted in the summary (all five appear across the sample runs); `review_required` asserted per record |
+| Never silently discard | **Verified Complete** | Blank lines counted (`blank=`), non-UTF-8 counted (`non_utf8=`) and replaced (JSON must be UTF-8), overlong lines cut + `line_truncated` + counted (e2e `extract_limits_and_truncation_are_disclosed`), unparsable lines written as `UNCLASSIFIED` with `raw_record`, `--record-limit` prints `stopped at the record limit … the input was not exhausted`, `--valid-only` counts what it drops (`filtered=`) |
+| Four-level duplicate analysis, never merges | **Verified Complete** | Unit `duplicates_are_flagged_without_merging`; e2e `extract_flags_duplicates_without_merging` (4 in → 4 out, `duplicate_exact`/`duplicate_same_account`/`identifier_seen_on_other_domain`, different passwords keep separate records) |
+| Streaming, memory bounded | **Verified Complete** | `VmHWM` sampled every 50 ms during the run: 2,000,000 records 18.0 s / **6 MiB** (`--no-duplicate-scan`), 22.6 s / 91 MiB (with duplicates), 4,000,000 records 34.4 s / **6 MiB**. Output verified each time (`verified=ok`, 2.68 GB artifact at 4M) |
+| Deterministic output | **Verified Complete** | e2e `extract_is_deterministic_and_handles_crlf` (two runs byte-identical; CRLF produces the same fields as LF); 2×2M runs `cmp`-identical at the CLI |
+| Never fetch or authenticate to a URL | **Verified Complete** | `src/extract.rs` contains no network code (no `TcpStream`/`reqwest`/`curl`); grep of the module for `connect`/`http` client APIs returns nothing |
+| Suite state | **Verified Complete** | `cargo test --offline` → **105 passed / 0 failed** (73 unit, 2 migration, 28 regression, 2 report); `cargo build --release` → 0 warnings; strict-lint proxy (`cargo check --all-targets` with `unused_qualifications`, `trivial_casts`, `trivial_numeric_casts`, `single_use_lifetimes`, `elided_lifetimes_in_paths`, `variant_size_differences`, `unused_import_braces`) → nothing in `src/extract.rs` or `tests/regression_e2e.rs` |
+| Docs | **Verified Complete** | `datavault extract --help` and `datavault --help` compared programmatically with the blocks in `COMMAND_REFERENCE.md` (normalised trailing spaces): identical |
+
+Verified commands and results (this checkout):
+
+```text
+$ cargo test --offline
+running 73 tests  ... test result: ok. 73 passed; 0 failed
+running  2 tests  ... test result: ok. 2 passed; 0 failed      (migration)
+running 28 tests  ... test result: ok. 28 passed; 0 failed     (regression_e2e)
+running  2 tests  ... test result: ok. 2 passed; 0 failed      (report)
+
+$ ./target/release/datavault extract /tmp/x/sample.txt --output /tmp/x/out.jsonl
+extract: files=1 lines=9 blank=1 non_utf8=0 records=8 filtered=0 bytes=5397 verified=ok
+public_suffix: rules=10637 snapshot=fb7b2f6c14cfb03225337305b59adbc9a0fadc1e
+types: URL_EMAIL_PASSWORD=2 EMAIL_PASSWORD=1 URL_PHONE_PASSWORD=1 PHONE_PASSWORD=1
+       URL_USERNAME_PASSWORD=1 USERNAME_PASSWORD=1 UNCLASSIFIED=1
+status: VALID=4 VALID_WITH_WARNINGS=1 INVALID=0 NEEDS_REVIEW=2 UNCLASSIFIED=1
+duplicates: records_flagged=1
+notes: duplicate_same_account=1 ip_host=1 missing_identifier=1 missing_password=1
+       multiple_identifiers=1 password_contains_delimiter=2 unparsable_structure=1
+```
+
+Design decisions worth pinning (all covered by tests):
+
+1. **The identifier is positional; ambiguity is flagged, never resolved.**
+   `EMAIL:john_doe:pw` parses as email + password `john_doe:pw` and is marked
+   `NEEDS_REVIEW` with `multiple_identifiers` — both readings are preserved in
+   the artifact (`password` and `raw_record`), and neither is chosen for you.
+2. **A bare host is a URL only when its last label is a public suffix.**
+   Otherwise `john.doe` would become a hostname. Schemes, `www.`, `//`, IP
+   literals and `localhost` bypass the check.
+3. **Leading-URL boundary selection is validated, not assumed.** Candidates are
+   tried longest-first and rejected when the path/query/fragment would contain
+   a field separator or when the URL would swallow a userinfo candidate that a
+   shorter prefix explains (`https://host/:user@example.com:pw`).
+4. **`parse_url` cannot fail.** A malformed URL still yields `url_original`
+   plus `invalid_url`/`invalid_host`/`invalid_port`, so the record is `INVALID`
+   rather than silently re-interpreted as a username.
+5. **Passwords are exact.** The only text the engine removes is the separator
+   run that introduces the *next* labelled field; everything else — leading
+   spaces after the separator included — is part of the value, and edge
+   whitespace is disclosed as `password_edge_whitespace`.
+
+## Addendum — 2026-12-26 (fifth pass): `datavault extract` restructured, noise harmonised, disposition split
+
+The brief for this pass was a restructure rather than a patch: the extraction
+engine had to become a stage tree with each stage independently testable, learn
+to recognise well-formed records that are wrapped in scaffolding, and stop
+storing lines that are not records at all. All three are done and covered by
+tests (`87` unit tests, `30` regression end-to-end tests, `2` migration, `2`
+report — 121 passing, 0 failed).
+
+### 1. One module per stage
+
+`src/extract.rs` (one 2,300-line file) is gone. The engine is now
+`src/extract/{mod,sanitize,layout,url,tokens,psl,emit}.rs`:
+
+| Module | Stage |
+| --- | --- |
+| `mod.rs` | input acquisition, streaming loop, disposition, summary |
+| `sanitize.rs` | noise harmonisation (candidate readings of a line) |
+| `layout.rs` | field layout: format identification, boundary detection, assembly, ranking |
+| `url.rs` | URL decomposition (never fails) |
+| `tokens.rs` | token classification and evidence |
+| `psl.rs` | public suffix list, hostname validity, punycode |
+| `emit.rs` | JSON Lines emission, duplicate index, verification |
+
+`mod.rs` documents the stage table; the tests name the stage they exercise, so
+a failure points at a stage rather than at "the parser".
+
+### 2. Noise is harmonised by enumeration, not by a pattern zoo
+
+Scaffolding around records varies without limit — `42. `, `[7] `, `Row 12: `,
+`123|`, `2026-12-26 12:00:01 `, `…T12:00:01.123Z `, `INFO `, `WARN: `, `- `,
+`> `, `"…"`, `'…'`, `<…>`, `(…)`, `[…]`, ` |`, `,,`, ` # comment`, ` [12]` — so
+the sanitizer does not try to name it. It enumerates the plausible readings of
+the line (the line itself plus every combination of a recognised leading and
+trailing decoration, bounded at six leading and four trailing steps), parses
+each reading, and keeps the best by **structure first, then verdict, then
+fewest notes, then least context removed**. Consequences that are pinned by
+tests:
+
+- The raw line is always a candidate and wins ties, so a line that already
+  parses cleanly is never rewritten (`a_clean_record_is_never_rewritten`).
+- Every accepted removal is named in `validation_notes`, and `raw_record`
+  keeps the original bytes (`noisy_lines_are_harmonised_and_every_removal_is_named`).
+- A numeric first field is only a decoration when the remaining reading is a
+  record; `1234:pw` stays a numeric username
+  (`a_numeric_first_field_is_not_eaten_when_it_could_be_a_username`).
+- A real URL is never eaten as a decoration
+  (`a_real_url_is_never_treated_as_noise`).
+- The candidate list is a fixed-size, allocation-light structure that borrows
+  from the line (`Candidate<'a>`, `MAX_CANDIDATES = 32`, `Notes` as an inline
+  array), so a multi-million-line corpus cannot grow memory with noise.
+
+### 3. Only records are records
+
+A line becomes a record only when it has exactly one primary identifier **and**
+a password. Everything else is now counted by reason and written to a rejects
+artifact instead of being stored:
+
+| Reason | Meaning |
+| --- | --- |
+| `no_fields` | nothing credential-like (prose, log line, comment, IP list) |
+| `no_password` | an identifier, no password (a bare email) |
+| `no_identifier` | a password-shaped value, no identifier |
+| `url_only` | a URL and nothing else |
+| `prose_password` | a username-shaped word followed by a sentence |
+
+`--rejects-output` sets the path (default `<output-stem>.rejects.jsonl`),
+`--no-rejects` keeps only the counts, and `--keep-unclassified` writes the
+complete stream into the main artifact for callers that want one file. The
+rejects file is staged, renamed and read back (its line count must equal the
+reported `rejected` count) exactly like the main artifact.
+
+### 4. Evidence replaces optimism
+
+A token is a username only when it could be one — three to 64 characters, no
+whitespace, not prose, not a log level, not a date, not an address, not a bare
+hostname, and four or more digits for a numeric handle (two or three digits are
+a row number). A bare word on both sides (`admin:admin`) is stored and disclosed
+as `weak_identifier_evidence`; a username-shaped word followed by a sentence is
+not stored (`prose_password`). `review_required` is now also true for `INVALID`,
+so a defective record can never slip through `--valid-only`.
+
+A known and deliberate boundary: `User-Agent: Mozilla/5.0` is structurally
+identical to `admin:hunter2`, and the engine stores it (thin evidence is
+disclosed) rather than pretending a header can be told from a login. Lines that
+are *definitely* not credentials are the ones the rejects stage recognises.
+`--valid-only` is the reviewer's path to a set that needs no attention.
+
+### 5. Verification
+
+```
+cargo test --offline                       121 passed, 0 failed
+cargo build --offline --release            clean (no warnings)
+strict lint pass (-W unused_qualifications, trivial_casts,
+  trivial_numeric_casts, single_use_lifetimes,
+  elided_lifetimes_in_paths, variant_size_differences,
+  unused_import_braces)                    clean
+```
+
+Scale (release build, 2-vCPU sandbox):
+
+| Corpus | Time | Peak RSS | Artifact |
+| --- | --- | --- | --- |
+| 1,000,000 clean records | 10.3 s | 91 MiB | 693 MB, `verified=ok` |
+| 1,000,000 decorated records (`42. `, `INFO `, `[n] … |`) | 21.1 s | 6 MiB | 741 MB, 1,000,000 records, none rejected |
+
+The noisy corpus is the worst case for the harmoniser — every line needs the
+candidate enumeration — and it stays flat in memory because the candidates
+borrow from the line buffer.
+
+Acceptance criteria affected by this pass (all re-verified): noise tolerance
+without data loss (criteria 3, 12), one identifier per record with ambiguity
+flagged (2, 6), no improvised storage of lines that match no category (13), all
+tests passing (15), and streaming for large datasets (11).
+
+## Addendum — 2026-12-26 (sixth pass): a verification battery, and the defects it found
+
+The engine is only worth what it can prove, so this pass adds
+`tools/verify_extract.py`: 400 checks that build the binary, run the suite, then
+drive the extractor over purpose-built corpora and assert the answers. It writes
+nothing inside the repository and prints one pass/fail report.
+
+```
+python3 tools/verify_extract.py                 # everything, ~65 s
+python3 tools/verify_extract.py --skip-tests    # skip cargo test
+python3 tools/verify_extract.py --stress 2000000
+```
+
+Coverage, by section: environment, release build, `cargo test` (all four
+targets), the six structures with every delimiter (`|`, `;`, `,`, tab, space,
+`:`) and both label forms, the URL matrix (scheme-less, IDN, punycode, IPv4,
+IPv6, non-standard ports, paths/queries/fragments, `co.uk`-style suffixes,
+`localhost`, internal hosts, malformed URLs, userinfo), the identifier matrix
+(plus-addressing, IDN email, case, `+CC`, `+CC (0)…`, `00…`, national numbers,
+numeric usernames, dotted/dashed usernames), password boundaries (colons,
+spaces, quotes, Unicode, edge whitespace, comments), noise harmonisation (nine
+decoration classes, stacked, with `raw_record` compared byte for byte),
+disposition and the rejects artifact (schema, reasons, the three switches, every
+line accounted for exactly once), the five duplicate levels, input robustness
+(CRLF, BOM, empty, blank, non-UTF-8, 70 kB line, missing input, directory input,
+no staging leftovers), the JSON schema (28 keys, id/line contiguity, status
+vocabulary, `review_required` consistency, URL-field nullability, count
+agreement), determinism, and a streaming run at scale.
+
+### Defects the battery found, and fixed
+
+1. **A URL was split into a username called `https`.** `https://example.com/login
+   user@example.com secret` parsed as `USERNAME_PASSWORD` with the password
+   `//example.com/login user@example.com secret`, silently. A scheme followed by
+   `//` is now never a username, which also lets a space-delimited
+   `URL EMAIL PASS` line parse as the record it is.
+2. **A malformed URL was re-read as a username.** A field beginning with a
+   scheme is now always a URL: `https://exa mple.com/x` keeps its
+   `url_original`, is marked `INVALID` with `invalid_host`, and requires review.
+3. **`url_normalized` dropped the userinfo**, which names a different resource.
+   It is kept verbatim (only scheme and host are canonicalised) and disclosed
+   with `userinfo_present`.
+4. **Telephone normalisation was arithmetic, not telephony.** `+31 (0)6-1234-5678`
+   gave `+310612345678` (inventing a digit) and `0031 6 1234 5678` gave nothing.
+   Both now give `+31612345678`: the `(0)` trunk prefix is dropped, the `00`
+   prefix is treated as the international prefix it is. A national number is
+   still never guessed (`(555) 123-4567` stays unnormalised with
+   `phone_without_country_code`).
+5. **`duplicate_of` was emitted but never populated.** It now carries the
+   `record_id` of the record an exact duplicate repeats; the schema is 25
+   specification fields plus three traceability fields (`source_file`,
+   `raw_record`, `duplicate_of`).
+6. **A trailing comment was trimmed out of the password.** `pw # old login`
+   would have lost bytes to a guess. Comment markers are no longer stripped:
+   the password keeps every byte and the record says
+   `trailing_comment_suspected`. Structural debris (a dangling `|`, a counter,
+   a wrapper) is still removed, and still named.
+7. **The fifth duplicate level did not exist.** `related_identifier_for_review`
+   now relates identifiers that share a name shape (`j.doe`, `jdoe`,
+   `jdoe@example.com`), never merges them, and marks the later record
+   `NEEDS_REVIEW`. `--valid-only` therefore runs duplicate analysis before it
+   filters, so a corpus-level finding can still ask for a human.
+
+### Verification results
+
+```
+cargo test --offline                    126 passed, 0 failed
+cargo build --offline --release         clean (no warnings)
+strict lint pass (unused_qualifications, trivial_casts,
+  trivial_numeric_casts, single_use_lifetimes,
+  elided_lifetimes_in_paths, variant_size_differences,
+  unused_import_braces)                 clean
+python3 tools/verify_extract.py         400 checks, 0 failed (65 s)
+  streaming run, 200,000 lines          120,000 records, 1.7 s, 7 MiB peak RSS
+```
+
+Acceptance criteria touched: all six structures with all delimiters (1, 2),
+URL processing including malformed and IDN inputs (4, 5), identifier
+classification including international telephony (6), password losslessness
+(7), duplicate detection at five levels without merging (9), schema conformance
+(10), streaming (11), and all tests passing (15).

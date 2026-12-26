@@ -1,8 +1,10 @@
 mod archive;
 mod db;
 mod export;
+mod extract;
 mod hw;
 mod ingest;
+mod organize;
 mod pipeline;
 mod recognize;
 mod report;
@@ -41,6 +43,10 @@ enum Command {
     Search(SearchArgs),
     /// Generate a CSV or XLSX export on demand (never a permanent copy)
     Export(ExportArgs),
+    /// Prepare recognized records as a Frappe "Datavault" import database
+    Organize(OrganizeArgs),
+    /// Extract structured, classified records from raw text into JSON Lines
+    Extract(ExtractArgs),
     /// Report measured storage accounting
     Stats(StatsArgs),
     /// Analytics and data-quality report for indexed records
@@ -171,6 +177,61 @@ struct SearchArgs {
     regex: bool,
     #[clap(short = 'j', long, default_value_t = 0, help = "Content-search worker threads; 0 = all cores")]
     threads: usize,
+}
+
+#[derive(Parser, Debug)]
+struct ExtractArgs {
+    #[clap(value_name = "PATH", help = "Files or directories to read (one record per line)")]
+    paths: Vec<String>,
+    #[clap(short, long, value_name = "PATH", help = "Output JSON Lines file; written to a temp file and renamed when complete")]
+    output: String,
+    #[clap(long, default_value_t = 0, value_name = "N", help = "Stop after N records (0 = no limit); stopping early is reported")]
+    record_limit: usize,
+    #[clap(long, help = "Write only records that need no review (VALID / VALID_WITH_WARNINGS); the rest are counted")]
+    valid_only: bool,
+    #[clap(long, help = "Skip duplicate analysis (faster; no duplicate notes)")]
+    no_duplicate_scan: bool,
+    #[clap(
+        long,
+        value_name = "PATH",
+        help = "Where lines that are not records are written, with their reason [default: <output>.rejects.jsonl]"
+    )]
+    rejects_output: Option<String>,
+    #[clap(long, help = "Do not write a rejects file (non-records are then only counted)")]
+    no_rejects: bool,
+    #[clap(
+        long,
+        help = "Write non-records into the main artifact too (complete stream) instead of separating them"
+    )]
+    keep_unclassified: bool,
+    #[clap(long, default_value_t = extract::DEFAULT_MAX_LINE_BYTES, value_name = "N", help = "Maximum bytes read from one line; longer lines are truncated and flagged")]
+    max_line_bytes: usize,
+    #[clap(long, help = "Suppress the summary")]
+    quiet: bool,
+}
+
+#[derive(Parser, Debug)]
+struct OrganizeArgs {
+    #[clap(short, long, value_name = "PATH", help = "Output SQLite file; written to a temp file and renamed (the vault is never modified)")]
+    output: String,
+    #[clap(long = "type", value_name = "TYPE", help = "Force one of the 56 Frappe combination types; values outside it are pruned (default: derive per record, empty when unknown)")]
+    type_name: Option<String>,
+    #[clap(long, value_name = "TEXT", help = "Only records whose classification contains TEXT")]
+    classification: Option<String>,
+    #[clap(long, value_name = "TEXT", help = "Only records whose source path contains TEXT")]
+    path: Option<String>,
+    #[clap(long, alias = "status-filter", value_name = "TEXT", help = "Only records with this status (ok, error, or a tag)")]
+    status: Option<String>,
+    #[clap(long, default_value_t = 1_000_000, value_name = "N", help = "Maximum records to organize")]
+    record_limit: usize,
+    #[clap(long, default_value_t = organize::DEFAULT_MAX_EXPANSIONS, value_name = "N", help = "Maximum output rows per record (multi-value fields explode into one row per value)")]
+    max_expansions: usize,
+    #[clap(long, help = "Also write non-credential categories (tokens, ports, timestamps, ...) into the unknown column")]
+    extra_as_unknown: bool,
+    #[clap(long, help = "Report counts without creating the output file")]
+    dry_run: bool,
+    #[clap(long, help = "Suppress the summary")]
+    quiet: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -425,6 +486,8 @@ fn build_filters(
         limit,
         offset,
         sort: sort.to_string(),
+        after_id: None,
+        with_duplicates: true,
     })
 }
 
@@ -501,6 +564,12 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
     }
 
     let create = matches!(cli.command, Command::Scan(_) | Command::Import(_) | Command::Resume(_));
+    // `extract` reads the given files and never touches the vault, so it runs
+    // before the vault is opened.
+    if let Command::Extract(args) = &cli.command {
+        return run_extract(args);
+    }
+
     let vault = db::Vault::open(&vault_path, create).map_err(|e| {
         eprintln!("error: cannot open vault at {}: {}", vault_path.display(), e);
         1
@@ -673,6 +742,41 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
                 a.format, s.path.display(), s.rows, s.sheets, s.bytes, s.files, s.pruned, s.pruned_bytes);
             Ok(())
         }
+        // Unreachable: `extract` is dispatched before the vault is opened.
+        Command::Extract(a) => run_extract(&a),
+        Command::Organize(a) => {
+            if a.max_expansions == 0 {
+                eprintln!("error: --max-expansions must be at least 1");
+                return Err(2);
+            }
+            let type_name = match a.type_name.as_deref() {
+                Some(requested) => match organize::canonical_type(requested) {
+                    Some(canonical) => Some(canonical),
+                    None => {
+                        eprintln!("error: unknown --type; use one of the 56 Frappe combination types");
+                        return Err(2);
+                    }
+                },
+                None => None,
+            };
+            let options = organize::OrganizeOptions {
+                output: PathBuf::from(&a.output),
+                type_name,
+                classification: a.classification.clone(),
+                path: a.path.clone(),
+                status: a.status.clone(),
+                record_limit: a.record_limit.max(1).min(1_000_000),
+                max_expansions: a.max_expansions,
+                extra_as_unknown: a.extra_as_unknown,
+                dry_run: a.dry_run,
+            };
+            let outcome = organize::run_organize(&vault, &options)
+                .map_err(|e| { eprintln!("error: organize failed: {}", e); 1 })?;
+            if !a.quiet {
+                organize::print_summary(&outcome);
+            }
+            Ok(())
+        }
         Command::Stats(a) => {
             let r = stats::compute(&vault, a.storage_breakdown).map_err(|e| { eprintln!("error: stats failed: {}", e); 1 })?;
             if a.persist {
@@ -791,6 +895,55 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
             Ok(())
         }
     }
+}
+
+/// `records.jsonl` -> `records.rejects.jsonl`, beside the artifact.
+fn default_rejects_path(output: &std::path::Path) -> PathBuf {
+    let stem = output.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "records".to_string());
+    let name = format!("{}.rejects.jsonl", stem);
+    match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn run_extract(args: &ExtractArgs) -> std::result::Result<(), i32> {
+    let paths: Vec<PathBuf> = args.paths.iter().map(PathBuf::from).collect();
+    if paths.is_empty() {
+        eprintln!("error: extract needs at least one input path");
+        return Err(2);
+    }
+    if args.max_line_bytes < 16 {
+        eprintln!("error: --max-line-bytes must be at least 16");
+        return Err(2);
+    }
+    let output = PathBuf::from(&args.output);
+    let rejects_output = if args.no_rejects || args.keep_unclassified {
+        None
+    } else {
+        Some(match &args.rejects_output {
+            Some(path) => PathBuf::from(path),
+            None => default_rejects_path(&output),
+        })
+    };
+    let options = extract::ExtractOptions {
+        output,
+        record_limit: args.record_limit,
+        valid_only: args.valid_only,
+        duplicate_scan: !args.no_duplicate_scan,
+        rejects_output,
+        keep_unclassified: args.keep_unclassified,
+        max_line_bytes: args.max_line_bytes,
+    };
+    let outcome = extract::run_extract(&paths, &options)
+        .map_err(|error| {
+            eprintln!("error: extract failed: {}", error);
+            1
+        })?;
+    if !args.quiet {
+        extract::print_summary(&outcome, &extract::public_suffix_list());
+    }
+    Ok(())
 }
 
 fn main() {

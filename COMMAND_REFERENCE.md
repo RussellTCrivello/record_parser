@@ -1,3 +1,19 @@
+`validation_notes` vocabulary: `missing_identifier`, `missing_password`,
+`empty_password`, `invalid_email`, `invalid_phone`, `invalid_url`,
+`invalid_host`, `invalid_port`, `unresolved_domain`, `ip_host`, `idn_host`,
+`trailing_dot`, `userinfo_present`, `phone_without_country_code`,
+`password_contains_delimiter`, `password_edge_whitespace`,
+`identifier_whitespace_trimmed`, `weak_identifier_evidence`,
+`multiple_identifiers`, `prose_password`, `unparsable_structure`,
+`empty_record`, `line_truncated`, `non_utf8_replaced`, `duplicate_label`, `duplicate_exact`, `duplicate_same_account`,
+`identifier_seen_on_other_domain`, `domain_seen_with_other_identifier`,
+`related_identifier_for_review`, `trailing_comment_suspected`, and the harmonisation notes
+`leading_line_number_removed`, `leading_timestamp_removed`,
+`leading_log_level_removed`, `leading_marker_removed`, `wrapper_removed`,
+`trailing_separator_removed`, `trailing_counter_removed`,
+`trailing_whitespace_removed`. A comment marker inside a password is *never*
+removed: the record carries `trailing_comment_suspected` and the bytes stay.
+
 # datavault — Complete Command Reference
 
 `datavault` 2.0.0 is a storage-first, deduplicating record index: it discovers
@@ -47,11 +63,13 @@ SUBCOMMANDS:
     control     Pause, resume, or cancel a running job
     dedup       Recompute file/record/normalized duplicate groups
     export      Generate a CSV or XLSX export on demand (never a permanent copy)
+    extract     Extract structured, classified records from raw text into JSON Lines
     help        Print this message or the help of the given subcommand(s)
     import      Scan an explicit list of files into the vault
     index       Rebuild duplicate groups and SQLite query statistics
     jobs        List running and completed jobs with live metrics
     optimize    WAL checkpoint, ANALYZE and optional VACUUM
+    organize    Prepare recognized records as a Frappe "Datavault" import database
     report      Analytics and data-quality report for indexed records
     restore     Restore a vault snapshot
     resume      Continue interrupted / pending scan jobs
@@ -688,6 +706,368 @@ datavault --vault <VAULT> export --format xlsx --output <FILE> --limit 1000000 -
   `--max-rows-per-file`.
 
 
+
+### `organize` — prepare a Frappe "Datavault" import database
+
+
+```text
+datavault-organize
+Prepare recognized records as a Frappe "Datavault" import database
+
+USAGE:
+    datavault organize [OPTIONS] --output <PATH>
+
+OPTIONS:
+        --classification <TEXT>    Only records whose classification contains TEXT
+        --dry-run                  Report counts without creating the output file
+        --extra-as-unknown         Also write non-credential categories (tokens, ports, timestamps,
+                                   ...) into the unknown column
+    -h, --help                     Print help information
+        --max-expansions <N>       Maximum output rows per record (multi-value fields explode into
+                                   one row per value) [default: 32]
+    -o, --output <PATH>            Output SQLite file; written to a temp file and renamed (the vault
+                                   is never modified)
+        --path <TEXT>              Only records whose source path contains TEXT
+        --quiet                    Suppress the summary
+        --record-limit <N>         Maximum records to organize [default: 1000000]
+        --status <TEXT>            Only records with this status (ok, error, or a tag)
+        --type <TYPE>              Force one of the 56 Frappe combination types; values outside it
+                                   are pruned (default: derive per record, empty when unknown)
+        --vault <PATH>             Vault directory (DATAVAULT_HOME, or <home>/.datavault)
+```
+
+#### Settings
+
+| Setting | Default | Description |
+|---|---|---|
+| `-o`, `--output <PATH>` | *(required)* | Destination SQLite file. Parent directories are created. The file is built in a hidden staging file beside it (`.\<name>.\<pid>.\<nanos>.tmp`) and renamed into place only once it is complete. |
+| `--type <TYPE>` | *(derive per record)* | Force one of the 56 Frappe combination types (`TYPE_FIELDS` in the Frappe app's `datavault_config.py`), matched case-insensitively. Values whose field is not part of the forced type are pruned (Frappe's `clear_irrelevant` rule) and counted in the `pruned values:` line. An unknown name exits 2. |
+| `--status <STATUS>` (alias `--status-filter`) | *(all)* | Status filter, identical to `search --status`. |
+| `--classification <SUBSTRING>` | *(all)* | Classification substring filter (upper-cased), identical to `search --classification`. |
+| `--path <SUBSTRING>` | *(all)* | Stored-path substring filter, identical to `search --path`. |
+| `--record-limit <N>` | `1000000` | Maximum records read from the vault (clamped to `[1, 1_000_000]` by the query layer). When the limit is reached, the summary says so. |
+| `--max-expansions <N>` | `32` | Maximum `frappe_import` rows a single record may produce. Rows beyond the cap are dropped and reported as `capped_rows` / `capped_records`. `0` exits 2. |
+| `--extra-as-unknown` | off | Also place non-credential categories (`port`, `numerical_id`, `account_id`, `timestamp`, `token`, `api_key`, `access_token`, `password_hash`, `metadata`) into the `unknown` column. Without it those categories are dropped. Password *hashes* are never treated as passwords. |
+| `--dry-run` | off | Plan and report counts without creating the output file. Nothing is written anywhere, and no directory content is created. |
+| `--quiet` | off | Suppress the summary line and skip/reject lines (errors are still printed to stderr). |
+
+#### Examples
+
+```text
+# Straightforward artifact for the Frappe importer
+datavault --vault <VAULT> organize --output <FILE>
+
+# Only password-classified records, at most 8 rows per record, quiet
+datavault --vault <VAULT> organize --output <FILE> --classification PASSWORD --max-expansions 8 --quiet
+
+# What would be written? (counts only; no file)
+datavault --vault <VAULT> organize --output <FILE> --dry-run
+
+# Force one type for a clean bulk import, and keep tokens in the unknown column
+datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra-as-unknown
+```
+
+#### Behaviour
+
+- **Read-only on the vault.** Records come from the same metadata reader
+  `search` and `export` use (`search::query_records`); the vault database is
+  never modified and no schema/migration is involved. Organizing does not
+  create a vault: with a missing vault the command exits 1.
+- **Artifact schema.** `frappe_import(row_id INTEGER PRIMARY KEY,
+  source_record_id, source_path, source_line, entry_id, naming_series, type,
+  url_name, domain_name, email_address, username, phone, password,
+  ipv4_or_ipv6, unknown)` with index
+  `idx_frappe_import_source(source_record_id, source_path, source_line)`,
+  plus `import_skipped(skip_id, source_record_id, reason)` and
+  `organize_summary(key, value)`. `entry_id` and `naming_series` are left
+  empty so Frappe assigns them.
+- **Row contract.** A row is produced only when the record has a password
+  **and** at least one login identifier (email address, username, or phone).
+  Everything else becomes an `import_skipped` row with one of these reasons:
+
+  | Reason | Meaning |
+  |---|---|
+  | `missing_password` | The record holds no recognized password at all. |
+  | `missing_identifier` | No email address, username, or phone survives (a password alone is not importable). |
+
+- **Values are imported verbatim.** Whatever text the vault returns is written
+  to the artifact as-is. There is no filtering of the vault's `[REDACTED]`
+  placeholder: a password (or email, username, …) that is literally
+  `[REDACTED]` in the source is imported as that text, and a vault scanned with
+  `--no-store-secrets` therefore imports its placeholders verbatim as well.
+  Only the two contract rules above can turn a record into a skip.
+- **Multi-value fields explode.** Two emails produce two rows, never one
+  joined cell; no cell ever contains ` | `. Values are deduplicated per field
+  the way Frappe compares them: domain, email, and IP ignore case; everything
+  else, including passwords, must match exactly. `--max-expansions` caps the
+  cartesian product per record, and the summary reports exactly what was
+  capped.
+- **Type derivation.** `type` is the combination whose field set exactly
+  matches the record's populated fields; otherwise the column is empty so
+  Frappe infers the type. `unknown` never contributes to the type. The 56
+  names are verified against the Frappe app's `TYPE_FIELDS`.
+- **Value normalization.** Non-password values are trimmed, passwords keep
+  their whitespace exactly. Blank values are absent. NUL characters, values
+  longer than 140 characters (characters, not bytes), and unparseable
+  IPv4/IPv6 values cannot be stored by Frappe, so they are rejected and
+  counted per reason (`rejected_value_too_long`, `rejected_value_unstorable`,
+  `rejected_value_invalid_ip`) — never echoed. No value is rejected for its
+  text.
+- **Streaming reads.** The vault is read in `id`-ordered pages through the same
+  reader `search`/`export` use, with a keyset cursor (`id > last`) rather than
+  `OFFSET`, so the cost per page stays constant on a large vault. A reader
+  thread fills the next page while the current one is planned and written, and
+  only two pages exist at a time: peak memory is a few MiB plus the write
+  buffer, independent of vault size (measured 158 MiB on a 400,000-record
+  vault, against 806 MiB when the whole result set was materialized). The
+  reader also skips the duplicate-fingerprint pass, which `organize` never
+  reads.
+- **Atomic replacement.** Rows stream into a hidden staging file beside the
+  output in batches of 10,000, so peak memory stays flat however many rows a
+  vault produces. The staging file is flushed, closed, and only then renamed
+  over `--output`; a rename that fails transiently (another program briefly
+  holding the file) is retried eight times, and a destination that stays
+  locked keeps the finished artifact and names it in the error instead of
+  destroying it. A run that fails at any point deletes its staging file and
+  leaves an existing `--output` byte-identical; a successful run replaces the
+  file wholesale and sweeps staging files left by earlier interrupted runs.
+  The finished file is created owner-only (`0600`) on Unix because it holds
+  plaintext passwords. `--dry-run` creates nothing. The staging database is
+  built with `journal_mode=OFF`, `synchronous=OFF`, `temp_store=MEMORY`,
+  `cache_size=64 MiB` and `locking_mode=EXCLUSIVE`: it is scratch space and is
+  never observed half-written, so per-transaction journalling and fsync buy
+  nothing. Durability is provided once, at the end — the completed file is
+  fsynced, closed, renamed, and the parent directory is fsynced. A crash at any
+  point during the build leaves a staging file that the next successful run
+  sweeps, and an untouched `--output`.
+- **Value rules match the app.** `tools/frappe_parity.py` executes the Frappe
+  app's own `datavault_config.py` and writes
+  `tests/fixtures/frappe_parity.tsv`: 399 (field, value) pairs plus every
+  combination type, its visibility set, and type derivation. The unit test
+  `frappe_value_rules_match_the_upstream_app` replays that fixture, so trimming
+  (Python's `str.strip()` also treats U+001C–U+001F as whitespace), code-point
+  counting for the 140-character limit, Unicode case folding for dedupe, NUL
+  rejection, and IP syntax — including an RFC 4007 `%zone` suffix, which
+  `std::net` does not parse — cannot drift from the importer. Regenerate the
+  fixture when the app's rules change.
+- **Values are never printed.** The summary reports counts and reasons only
+  (`organize: records_read=… organized=… skipped=… rows=… planned_rows=…
+  capped_rows=… capped_records=…`, then `skip reasons:`, `pruned values:`,
+  `rejected values:`). The output path is not printed either, and every value
+  in `organize_summary` is a count or a fixed token.
+- **Exit codes.** `0` success; `1` the vault cannot be opened or the artifact
+  cannot be written; `2` invalid option value (unknown `--type`,
+  `--max-expansions 0`).
+
+
+### `extract` — structured, classified records out of raw text
+
+```text
+datavault-extract 
+Extract structured, classified records from raw text into JSON Lines
+
+USAGE:
+    datavault extract [OPTIONS] --output <PATH> [PATH]...
+
+ARGS:
+    <PATH>...    Files or directories to read (one record per line)
+
+OPTIONS:
+    -h, --help                     Print help information
+        --keep-unclassified        Write non-records into the main artifact too (complete stream)
+                                   instead of separating them
+        --max-line-bytes <N>       Maximum bytes read from one line; longer lines are truncated and
+                                   flagged [default: 65536]
+        --no-duplicate-scan        Skip duplicate analysis (faster; no duplicate notes)
+        --no-rejects               Do not write a rejects file (non-records are then only counted)
+    -o, --output <PATH>            Output JSON Lines file; written to a temp file and renamed when
+                                   complete
+        --quiet                    Suppress the summary
+        --record-limit <N>         Stop after N records (0 = no limit); stopping early is reported
+                                   [default: 0]
+        --rejects-output <PATH>    Where lines that are not records are written, with their reason
+                                   [default: <output>.rejects.jsonl]
+        --valid-only               Write only records that need no review (VALID /
+                                   VALID_WITH_WARNINGS); the rest are counted
+        --vault <PATH>             Vault directory (DATAVAULT_HOME, or <home>/.datavault)
+```
+
+#### Settings
+
+| Setting | Default | Description |
+|---|---|---|
+| `-o`, `--output <PATH>` | *(required)* | Destination JSON Lines file. Parent directories are created. The file is built in a hidden staging file beside it (`.<name>.<pid>.tmp`) and renamed into place only once every record is written and the file has been read back and counted. |
+| `<PATH>...` | *(required)* | Files and/or directories. A directory is walked recursively in sorted order, so the output is deterministic. A path that does not exist exits 1 *before* anything is written. |
+| `--record-limit <N>` | `0` (no limit) | Stop after `N` written records. Reaching the limit prints `extract: stopped at the record limit of N records; the input was not exhausted`, so a truncated run can never be mistaken for a complete one. |
+| `--valid-only` | off | Write only records that need no human review (`classification_status` `VALID` or `VALID_WITH_WARNINGS`). Everything else is dropped and counted in `filtered=`. |
+| `--no-duplicate-scan` | off | Skip the duplicate analysis. The artifact then carries no `duplicate_*` notes. |
+| `--max-line-bytes <N>` | `65536` | Bytes read from a single line. A longer line is cut at the boundary (never mid-UTF-8 sequence, because the cut is at a byte boundary and the tail is replaced lossily), marked `line_truncated`, and counted. Minimum 16. |
+| `--rejects-output <PATH>` | `<output-stem>.rejects.jsonl` | Where lines that are not records are written (see *Disposition*). Staged and verified like the main artifact. |
+| `--no-rejects` | off | Write no rejects file; non-records are then only counted in the summary. |
+| `--keep-unclassified` | off | Write non-records into the main artifact as well (the complete stream), instead of separating them. Implies `--no-rejects`. |
+| `--quiet` | off | Print no summary (the artifact is still written and verified). |
+
+#### Examples
+
+```text
+# Classify a dump into JSON Lines
+datavault extract ./dump.txt --output ./records.jsonl
+
+# A directory tree, only the records that need no review
+datavault extract ./corpus --output ./records.jsonl --valid-only
+
+# Fast pass without duplicate analysis, at most 10,000 records
+datavault extract ./corpus --output ./records.jsonl --no-duplicate-scan --record-limit 10000
+```
+
+#### The record schema (28 keys, in this order)
+
+| Key | Type | Meaning |
+|---|---|---|
+| `record_id` | integer | 1-based, contiguous, in output order. |
+| `record_type` | string | `URL_EMAIL_PASSWORD`, `EMAIL_PASSWORD`, `URL_PHONE_PASSWORD`, `PHONE_PASSWORD`, `URL_USERNAME_PASSWORD`, `USERNAME_PASSWORD`, or `UNCLASSIFIED`. |
+| `source_format` | string | `delimiter_pipe`, `delimiter_semicolon`, `delimiter_comma`, `delimiter_tab`, `delimiter_space`, `delimiter_colon`, `labelled`, `single_field`, `unparsable`, or `empty`. A record only reaches the artifact with one of the first six; the last three describe lines that are counted and rejected (or written with `--keep-unclassified`). |
+| `source_line` | integer | 1-based line number in `source_file`. |
+| `url_original` | string \| null | The URL exactly as it appeared in the record. Never rewritten. |
+| `url_normalized` | string \| null | Lower-cased scheme/host, host in A-labels, IPv6 hosts bracketed. No scheme invention, no default-port stripping, no trailing-slash insertion. |
+| `hostname` | string \| null | Host as written, lower-cased, without a trailing dot. IP literals are canonical (`2001:db8::1`, no brackets). |
+| `domain` | string \| null | Registrable domain (public suffix + one label) from the vendored Public Suffix List. **`null` when it cannot be determined** (`localhost`, `co.uk`, any IP) — never inferred. |
+| `subdomain` | string \| null | Everything before the registrable domain; `null` when there is nothing. |
+| `scheme` | string \| null | Lower-cased scheme; `null` when the record wrote none. |
+| `port` | integer \| null | Port when one was written. Default ports are not added and not removed. |
+| `path`, `query`, `fragment` | string \| null | Exactly as written, without their delimiter. |
+| `identifier_type` | string | `EMAIL`, `PHONE`, `USERNAME`, `UNCLASSIFIED`. |
+| `email`, `username`, `phone_original` | string \| null | Exactly one of the three is populated (none for `UNCLASSIFIED`). |
+| `phone_normalized` | string \| null | `+<digits>` when the number carries a country code; otherwise `null` plus a `phone_without_country_code` note. |
+| `password` | string \| null | Every byte after the separator (see *Passwords*). |
+| `classification_status` | string | `VALID`, `VALID_WITH_WARNINGS`, `INVALID`, `NEEDS_REVIEW`, `UNCLASSIFIED`. |
+| `validation_status` | string | Syntactic verdict without the ambiguity dimension: `VALID`, `VALID_WITH_WARNINGS`, `INVALID`, `UNCLASSIFIED`. |
+| `review_required` | boolean | `true` unless `classification_status` is `VALID` or `VALID_WITH_WARNINGS` — so `INVALID` and `NEEDS_REVIEW` both need a human. |
+| `validation_notes` | array of strings | Sorted, deduplicated vocabulary below. |
+| `duplicate_of` | null | Reserved; duplicates are reported as notes, and nothing is ever merged or rewritten. |
+| `source_file` | string | Path of the file the record came from, as given. |
+| `raw_record` | string | The input line, byte-for-byte (apart from the line terminator and replacement of invalid UTF-8). |
+
+`validation_notes` vocabulary: `missing_identifier`, `missing_password`,
+`empty_password`, `invalid_email`, `invalid_phone`, `invalid_url`,
+`invalid_host`, `invalid_port`, `unresolved_domain`, `ip_host`, `idn_host`,
+`trailing_dot`, `userinfo_present`, `phone_without_country_code`,
+`password_contains_delimiter`, `password_edge_whitespace`,
+`identifier_whitespace_trimmed`, `multiple_identifiers`, `unparsable_structure`,
+`empty_record`, `line_truncated`, `non_utf8_replaced`, `duplicate_label`,
+`duplicate_exact`, `duplicate_same_account`, `identifier_seen_on_other_domain`,
+`domain_seen_with_other_identifier`.
+
+#### Behaviour
+
+- **Identifiers need evidence.** A token is a username only when it could be
+  one: three to 64 characters, no whitespace, not prose, not a log level, not a
+  date, not an address, not a bare hostname, not a run of fewer than four
+  digits. A bare word on both sides of the separator (`admin:admin`) is stored
+  but disclosed as `weak_identifier_evidence`; a username-shaped word followed
+  by a sentence is not stored at all (`prose_password`).
+- **One identifier per record, or none.** The identifier is the field in the
+  identifier position: an optional URL, then exactly one email / phone /
+  username, then the password. When a strong identifier (email or phone) turns
+  up *inside* what would be the password, the record is kept whole and marked
+  `NEEDS_REVIEW` with `multiple_identifiers` — the engine never picks one
+  account out of several.
+- **Six primary structures.** `URL_EMAIL_PASSWORD`, `EMAIL_PASSWORD`,
+  `URL_PHONE_PASSWORD`, `PHONE_PASSWORD`, `URL_USERNAME_PASSWORD`,
+  `USERNAME_PASSWORD`, plus labelled forms (`URL=… | EMAIL=… | PASS=…`, also
+  with `:`/`;`/`,`), which are parsed by meaning rather than position.
+- **A URL is a URL only when its host can be named.** `example.com` is a URL
+  (`.com` is a public suffix) but `john.doe` is a username, because `.doe` is
+  not. Schemes, `www.`, `//`, IP literals and `localhost` need no such check.
+  An unbracketed `host:port:field` split always prefers the shorter URL, so a
+  port is never confused with a field separator.
+- **Registration is never guessed.** `domain`/`subdomain` come from the
+  vendored Public Suffix List (`data/public_suffix_list.dat`, generated by
+  `tools/build_psl.py`; the header records the upstream commit, date and
+  SHA-256, and `extract` prints `public_suffix: rules=… snapshot=…`). A host
+  that *is* a suffix, an IP literal, and `localhost` have `domain: null` and
+  an `unresolved_domain`/`ip_host` note.
+- **Passwords are opaque and lossless.** The password is every byte after the
+  separator, including spaces at either end, `:`, `;`, `|`, `=`, quotes and
+  backslashes. Nothing is trimmed, lower-cased, decoded or interpreted. When a
+  password had to absorb a delimiter (`EMAIL:pa:ss`), the delimiter is kept,
+  the record is marked `NEEDS_REVIEW` with `password_contains_delimiter`, and
+  `raw_record` disambiguates it. Leading/trailing whitespace in a password is
+  preserved and reported as `password_edge_whitespace`. A password is never
+  used as an identifier, and no password is ever tested against anything.
+- **Noise is harmonised, never silently.** Real dumps wrap records in
+  scaffolding: row numbers (`42. `, `[7] `, `Row 12: `, `123|`), timestamps
+  (`2026-12-26 12:00:01 `, `…T12:00:01.123Z `), log levels (`INFO `, `WARN: `),
+  bullets (`- `, `* `, `> `), wrappers (`"…"`, `'…'`, `<…>`, `(…)`, `[…]`) and
+  trailing debris (` |`, `,,`, ` # comment`, ` [12]`). None of it is matched by
+  one blessed pattern: the engine *enumerates* the plausible readings of the
+  line — the line itself, plus every combination of a recognised leading and
+  trailing decoration — parses each one, and keeps the best by structure first,
+  then verdict, then fewest notes, then least context removed. Two guarantees
+  come out of that design: a line that already parses cleanly is **never**
+  rewritten (the search only runs when the raw reading is unusable or
+  self-contradicting), and every removal that is accepted is named in
+  `validation_notes` (`leading_line_number_removed`, `leading_timestamp_removed`,
+  `leading_log_level_removed`, `leading_marker_removed`, `wrapper_removed`,
+  `trailing_separator_removed`, `trailing_counter_removed`,
+  `trailing_whitespace_removed`) while `raw_record` always keeps the original
+  bytes. A *comment* after a password (`pw # old login`) is not removed: the
+  password keeps its bytes and the record says `trailing_comment_suspected`.
+- **Only records are records.** A line becomes a record only when it really is
+  one of the six structures: exactly one primary identifier *and* a password.
+  Everything else — prose, log lines, headers, comments, a lone URL, a bare
+  email, an IP list — is counted by reason and written to the rejects artifact
+  with its exact text and the reason it was not stored: `no_fields` (nothing
+  credential-like), `no_password` (an identifier but no password), `no_identifier`
+  (a password but no identifier), `url_only` (a URL and nothing else),
+  `prose_password` (a username-shaped word followed by a sentence). Nothing is
+  dropped: `--keep-unclassified` writes the complete stream into the main
+  artifact instead, `--no-rejects` keeps the counts only, and `--rejects-output`
+  relocates the file.
+- **A bare `Word: word` line is a credential.** `User-Agent: Mozilla/5.0` is
+  structurally identical to `admin:hunter2`, so the engine stores it (flagged
+  when the evidence is thin) rather than pretending it can tell a header from a
+  login. The rejects artifact is where the lines that are *definitely* not
+  credentials go; `--valid-only` is how a reviewer gets a set that needs no
+  attention at all.
+- **Nothing is discarded.** Blank lines are counted (`blank=`), bytes that are
+  not UTF-8 are replaced (JSON must be UTF-8) and counted (`non_utf8=`), overlong
+  lines are cut and flagged, and a record limit stops the run with an explicit
+  message. Text that survives harmonisation is preserved in `raw_record`; text
+  that is not a record survives in the rejects artifact.
+- **Duplicate analysis has five levels**, all reported as notes on the record
+  that follows the first occurrence: `duplicate_exact` (same line, plus
+  `duplicate_of` pointing at the earlier `record_id`), `duplicate_same_account`
+  (same identifier, different password), `identifier_seen_on_other_domain`,
+  `domain_seen_with_other_identifier`, and `related_identifier_for_review`
+  (`j.doe`, `jdoe` and `jdoe@example.com` share one name shape, so a reviewer
+  sees them together; that finding alone raises the record to `NEEDS_REVIEW`).
+  Records are never merged, passwords are never used as identity, and a bounded
+  index (`4,000,000` entries) turns on `dedupe_saturated` rather than growing
+  without limit.
+- **Fifteen stages, each independently testable.** Input acquisition, record
+  boundary, noise harmonisation, format identification, URL identification,
+  identifier classification, password boundary detection, hostname/domain
+  separation, field validation, normalisation, duplicate analysis, classification
+  and review, output generation, integrity verification, and the summary. The
+  code is laid out the same way (`src/extract/{mod,sanitize,layout,url,tokens,psl,emit}.rs`),
+  so a defect points at a stage.
+- **Streaming.** Files are read line by line through a `BufReader`; each record
+  is serialised straight into the staging file. Measured on this machine
+  (release build): 2,000,000 records in 18 s at 6 MiB peak RSS without the
+  duplicate pass, 22.6 s at 91 MiB with it, and 4,000,000 records in 34 s at
+  6 MiB. Peak memory does not grow with the input.
+- **Verified artifact.** After the last record the staging file is fsynced,
+  renamed into place, then read back: the line count must match, the first line
+  must carry all 28 keys in order, and `identifier_type` must be one of the four
+  values. The summary ends with `verified=ok`; anything else is an error.
+- **Secrets are never printed.** The summary is counts only (record types,
+  statuses, notes, files, lines, blank lines, filtered, bytes, verification).
+- **Read-only, and vault-free.** `extract` reads the files you name and nothing
+  else; it never opens, creates or modifies a vault, and it never fetches or
+  authenticates to any URL it finds.
+- **Exit codes.** `0` success; `1` a missing input path or an artifact that
+  cannot be written/verified; `2` invalid option value.
 
 ### `stats` — measured storage accounting
 
@@ -1468,11 +1848,13 @@ SUBCOMMANDS:
     control     Pause, resume, or cancel a running job
     dedup       Recompute file/record/normalized duplicate groups
     export      Generate a CSV or XLSX export on demand (never a permanent copy)
+    extract     Extract structured, classified records from raw text into JSON Lines
     help        Print this message or the help of the given subcommand(s)
     import      Scan an explicit list of files into the vault
     index       Rebuild duplicate groups and SQLite query statistics
     jobs        List running and completed jobs with live metrics
     optimize    WAL checkpoint, ANALYZE and optional VACUUM
+    organize    Prepare recognized records as a Frappe "Datavault" import database
     report      Analytics and data-quality report for indexed records
     restore     Restore a vault snapshot
     resume      Continue interrupted / pending scan jobs
