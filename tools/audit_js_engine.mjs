@@ -199,7 +199,12 @@ function invariantViolations(record) {
     const invented = URL_PARTS.filter((f) => record[f] !== null && record[f] !== undefined);
     if (invented.length) push('url_parts_without_url', invented.join(', '));
   } else if (record.hostname === null || record.hostname === undefined) {
-    push('url_without_hostname', record.url_original);
+    // A URL the record declares unparsable keeps its original and has no
+    // hostname; that is preservation plus a flag, not loss.  Silence is the bug.
+    const declared = record.validation_status === 'INVALID' ||
+      (Array.isArray(record.validation_notes) && record.validation_notes.some((note) =>
+        /invalid_url|malformed_url|userinfo/.test(String(note))));
+    if (!declared) push('url_without_hostname', record.url_original);
   }
 
   // A domain is a registrable domain of the hostname, or it is null.
