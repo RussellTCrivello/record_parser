@@ -253,6 +253,32 @@ streaming run at scale) and prints a single pass/fail report. It runs each test
 target separately and names every failing test with its panic line, so one red
 target cannot hide the others.
 
+### Cross-implementation audit (browser engine as oracle)
+
+The same contract is implemented twice: by this engine, and by a self-contained
+browser engine vendored at `vendor/oracle/CredExtract_Pro_Advanced.html`
+(`window.CredEngine`, offline, no network, no storage). A second implementation
+is only worth having if it is measured, so `tools/audit_js_engine.mjs` runs the
+browser engine headless over `tests/fixtures/js_engine_cases.json` — 33 cases
+written from the contract, not from either implementation — and reports every
+field where it diverges:
+
+```powershell
+node tools\audit_js_engine.mjs            # exit code 1 while a divergence remains
+node tools\audit_js_engine.mjs --verbose  # every case, with observed values
+```
+
+It needs Node 18+ and nothing else. `docs/JS_ENGINE_AUDIT.md` records the
+findings of the first run: five defects, of which three are corruption rather
+than omission (two identifiers collapsed into a password and reported `VALID`;
+an IPv4 prefix stripped as noise, fabricating a `USERNAME_PASSWORD` record; the
+space-separated `URL EMAIL PASS` form — three of the six primary structures —
+skipped entirely). The parts that agree are the parts worth borrowing: the
+browser engine's registrable-domain logic, its `domain_unresolved=<reason>`
+notes and its domain/audit panes are the review workflow this engine's output
+deserves.
+
+
 Real dumps are noisy, so the engine harmonises each line before judging it: row
 numbers (`42. `, `[7] `, `Row 12: `, `123|`), timestamps, log levels, bullets,
 wrappers and trailing debris are enumerated as candidate readings, each one is

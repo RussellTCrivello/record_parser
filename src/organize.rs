@@ -919,7 +919,13 @@ impl StagedArtifact {
         }
         restrict_permissions(&self.staging)?;
         // Flush the finished file before it becomes the visible output.
-        fs::File::open(&self.staging)?.sync_all()?;
+        //
+        // The handle must be writable: `sync_all` is `FlushFileBuffers` on
+        // Windows, and that call is refused with `ERROR_ACCESS_DENIED` on a
+        // read-only handle.  `write(true)` does not truncate or alter the file
+        // (only `truncate(true)` would), so the finished artifact is made
+        // durable and never modified.
+        fs::OpenOptions::new().write(true).open(&self.staging)?.sync_all()?;
         commit_staging(&self.staging, &self.dest)?;
         self.finished = true;
         // Best effort: make the directory entry itself durable, drop staging
@@ -1853,6 +1859,9 @@ mod tests {
         assert_eq!(rows, total as i64, "every buffered row must reach the file");
         assert_eq!(max_id, total as i64, "row ids must be contiguous from 1");
         assert_eq!(skips, 1);
+        // Windows refuses to remove a directory that still holds an open file
+        // handle, and the connection above keeps one until it is dropped.
+        drop(conn);
         let _ = fs::remove_dir_all(&dir);
     }
 

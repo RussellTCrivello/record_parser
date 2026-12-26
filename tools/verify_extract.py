@@ -32,7 +32,7 @@ import time
 
 # Bumped whenever the report changes: a pasted run can then be attributed to
 # the script that produced it, which is not otherwise possible.
-REVISION = 4
+REVISION = 5
 
 CHECKS = 0
 FAILURES: list[str] = []
@@ -339,7 +339,12 @@ def section_environment(binary: str, built: bool) -> None:
     note(f"branch     {branch}")
     # A tree behind its own remote, or behind the default branch, explains a
     # report that disagrees with the code: say it before the checks run.
-    for remote_ref, label in ((f"origin/{branch}", f"origin/{branch}"), ("origin/main", "origin/main")):
+    refs = [(f"origin/{branch}", f"origin/{branch}")]
+    # On main the two refs are the same; reporting it twice reads like a
+    # duplication bug in the report rather than one fact stated once.
+    if f"origin/{branch}" != "origin/main":
+        refs.append(("origin/main", "origin/main"))
+    for remote_ref, label in refs:
         code, out, _ = run(["git", "-C", ROOT, "rev-list", "--count", f"HEAD..{remote_ref}"])
         if code != 0:
             continue
@@ -388,6 +393,21 @@ TEST_TARGETS = [
 ]
 
 
+# Failure details that name a platform rule rather than a logic bug.  The
+# marker is matched against the concatenated failure text of one test target.
+PLATFORM_HINTS = [
+    ("Access is denied",
+     "os error 5 on Windows: a file with an open handle cannot be renamed, removed or "
+     "flushed -- close the handle (sqlite Connection, File, BufWriter) before the "
+     "operation, and open for write before sync_all (FlushFileBuffers needs write access)"),
+    ("os error 32",
+     "os error 32 on Windows: the file is in use by another process "
+     "(antivirus, indexer or sync client); the operation retries, the report names the file"),
+    ("The process cannot access the file",
+     "a sharing violation on Windows: another handle holds the file"),
+]
+
+
 def failing_tests(output: str) -> list[tuple[str, str]]:
     """The failing test names and the first lines of why, from Cargo's output."""
     found: list[tuple[str, list[str]]] = []
@@ -425,6 +445,13 @@ def section_tests() -> None:
             failures = failing_tests(out)
             for name, detail in failures[:12]:
                 fail(f"{label}: {name}", detail)
+            # A Windows-only failure is usually a file-handle rule, not logic.
+            # Say which rule, so the next reader does not re-derive it.
+            blob = " ".join(detail for _, detail in failures)
+            for marker, hint in PLATFORM_HINTS:
+                if marker in blob:
+                    note(f"{label:11} {hint}")
+                    break
             if not failures:
                 fail(f"{label}: target failed", (err.strip().splitlines() or [""])[-1])
             # Parallelism hides and invents failures: say which kind this is.
@@ -440,6 +467,34 @@ def section_tests() -> None:
     check(targets_run == len(TEST_TARGETS), f"all {len(TEST_TARGETS)} test targets ran",
           f"{targets_run} reported a result line")
     check(total_failed == 0, f"0 test failures ({total_passed} passed)", f"{total_failed} failed")
+def section_oracle_audit() -> None:
+    """Run the browser-engine audit as information, never as a battery failure.
+
+    The vendored browser engine is a second implementation of the same contract,
+    so its divergences belong in the same report -- but they are not this
+    engine's failures, and folding them into the pass/fail count would make the
+    Rust result ambiguous.  The stage therefore only prints what it found.
+    """
+    section("oracle audit: browser engine vs contract (informational)")
+    node = shutil.which("node")
+    script = os.path.join(ROOT, "tools", "audit_js_engine.mjs")
+    if not node:
+        note("skipped    node is not on PATH")
+        return
+    if not os.path.exists(script):
+        note("skipped    tools/audit_js_engine.mjs is missing")
+        return
+    code, out, err = run([node, script], cwd=ROOT)
+    summary = [line.strip() for line in out.splitlines() if re.match(r"\s{2}(cases|records|invariants|self-check|duplicate|result)\s", line)]
+    for line in summary:
+        note(line)
+    if not summary:
+        note(f"no report      {(err.strip().splitlines() or ['the audit printed nothing'])[-1]}")
+        return
+    verdict = "PARITY" if any(line.startswith("result") and "PARITY" in line for line in summary) else "DIVERGENCES"
+    note(f"docs       docs/JS_ENGINE_AUDIT.md explains every divergence ({verdict}, exit {code})")
+
+
 def section_structures(corpus: Corpus) -> None:
     section("stage 4: the six structures and their delimiter variations")
     cases = [
@@ -982,6 +1037,7 @@ def main() -> int:
         section_schema(corpus)
         if args.stress:
             section_stress(corpus, args.stress)
+        section_oracle_audit()
     finally:
         if args.keep:
             print(f"\nkept: {corpus.dir}")

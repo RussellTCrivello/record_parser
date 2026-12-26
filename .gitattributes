@@ -9,3 +9,5 @@ tests/fixtures/frappe_parity.tsv -text
 *.dat                         -text
 *.tsv                         -text
 migrations/*.sql              -text
+# The browser engine is an oracle: the audit must evaluate identical bytes.
+vendor/oracle/*.html           -text
