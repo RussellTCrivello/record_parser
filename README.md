@@ -211,10 +211,10 @@ Multi-value fields explode into one row per value — two emails produce two
 rows, never a joined cell — and `--max-expansions` caps that per record with
 the capped rows reported. A row exists only if it has a password and at least
 one login identifier (email address, username, or phone); records without one
-go to `import_skipped` with `missing_password` / `missing_identifier`, and a
-vault that did not retain passwords (`--no-store-secrets`) yields
-`password_not_stored` — the `[REDACTED]` placeholder is never imported as a
-credential. `type` is one of the 56 Frappe combination names when the populated
+go to `import_skipped` with `missing_password` / `missing_identifier`. Values are
+imported verbatim: a password that is literally `[REDACTED]` is imported as
+that text, and a vault scanned with `--no-store-secrets` imports its
+`[REDACTED]` placeholders the same way. `type` is one of the 56 Frappe combination names when the populated
 fields match exactly, and stays empty (Frappe infers the type) when they do not. The artifact is written
 through a staging file in batches (flat memory for any vault size) and renamed
 into place, so a failed run never damages an existing output file, and

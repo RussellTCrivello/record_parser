@@ -16,11 +16,12 @@
 //!    joined list.  `max_expansions` caps the rows a single record may produce,
 //!    and the capped rows are reported in the summary.
 //!
-//! A third invariant protects the import from the vault's own placeholders: a
-//! value the vault did not retain (`[REDACTED]`, from `--no-store-secrets` or
-//! legacy hash-only rows) is never written as a credential.  A withheld
-//! password makes the record a `password_not_stored` skip; withheld
-//! non-password values are dropped and counted.
+//! Values are written exactly as the vault returns them.  There is no
+//! special-casing of the vault's `[REDACTED]` placeholder: a password (or any
+//! other value) that is literally `[REDACTED]` in the source is imported as
+//! that text, and a vault scanned with `--no-store-secrets` therefore imports
+//! its placeholders verbatim too.  Only the two contract rules above (password
+//! plus identifier) can turn a record into a skip.
 //!
 //! Values are never printed.  Everything the command reports is a count or a
 //! reason, so organizing a credential corpus does not leak it to a terminal or
@@ -65,11 +66,6 @@ const UNKNOWN: usize = 7;
 /// (`normalize_value` / `lookup_value_key` in `datavault/datavault_config.py`).
 const MAX_FIELD_CHARS: usize = 140;
 
-/// The vault's placeholder for a value it did not retain (`search::query_records`
-/// substitutes it for sensitive values scanned with `--no-store-secrets`, and
-/// for legacy hash-only rows).  It is never a credential: importing the literal
-/// string would create entries whose password is "[REDACTED]".
-const REDACTED: &str = "[REDACTED]";
 
 /// Values that are the same whatever their letter case; everything else,
 /// including passwords, must match exactly (`CASE_INSENSITIVE_VALUES`).
@@ -311,9 +307,6 @@ pub enum ValueReject {
     Unstorable,
     /// `ipv4_or_ipv6` that does not parse as an address.
     InvalidIp,
-    /// The vault did not retain this value (`--no-store-secrets`, legacy
-    /// hash-only rows), so the placeholder cannot be imported as a value.
-    Redacted,
 }
 
 impl ValueReject {
@@ -322,7 +315,6 @@ impl ValueReject {
             ValueReject::TooLong => "value_too_long",
             ValueReject::Unstorable => "value_unstorable",
             ValueReject::InvalidIp => "value_invalid_ip",
-            ValueReject::Redacted => "value_redacted",
         }
     }
 }
@@ -366,9 +358,6 @@ pub enum SkipReason {
     MissingPassword,
     /// No email address, username, or phone to log in with.
     MissingIdentifier,
-    /// The vault holds a password for this record but did not retain it
-    /// (`--no-store-secrets`); the placeholder must not be imported.
-    PasswordNotStored,
 }
 
 impl SkipReason {
@@ -376,7 +365,6 @@ impl SkipReason {
         match self {
             SkipReason::MissingPassword => "missing_password",
             SkipReason::MissingIdentifier => "missing_identifier",
-            SkipReason::PasswordNotStored => "password_not_stored",
         }
     }
 }
@@ -449,7 +437,6 @@ pub fn plan_record(fields: &[(String, String)], options: &PlanOptions<'_>) -> Re
     let mut seen: [HashSet<String>; 8] = Default::default();
     let mut rejects: BTreeMap<&'static str, usize> = BTreeMap::new();
 
-    let mut withheld_password = false;
     for (category, raw) in fields {
         // `match` rather than `let ... else`: the crate still builds with the
         // documented 1.63 toolchain floor.
@@ -463,15 +450,6 @@ pub fn plan_record(fields: &[(String, String)], options: &PlanOptions<'_>) -> Re
         };
         match normalize_value(field, raw) {
             Ok(value) if value.is_empty() => {}
-            Ok(value) if value == REDACTED => {
-                // A value the vault did not retain.  As a password it makes the
-                // record unimportable; as anything else it is simply dropped.
-                if field == PASSWORD {
-                    withheld_password = true;
-                } else {
-                    *rejects.entry(ValueReject::Redacted.as_str()).or_insert(0) += 1;
-                }
-            }
             Ok(value) => {
                 if seen[field].insert(lookup_key(field, &value)) {
                     buckets[field].push(value);
@@ -500,12 +478,7 @@ pub fn plan_record(fields: &[(String, String)], options: &PlanOptions<'_>) -> Re
     }
 
     if buckets[PASSWORD].is_empty() {
-        let reason = if withheld_password {
-            SkipReason::PasswordNotStored
-        } else {
-            SkipReason::MissingPassword
-        };
-        return RecordPlan::skipped(reason, rejects, pruned_values);
+        return RecordPlan::skipped(SkipReason::MissingPassword, rejects, pruned_values);
     }
     let has_identifier = !buckets[EMAIL_ADDRESS].is_empty()
         || !buckets[USERNAME].is_empty()
@@ -1012,20 +985,11 @@ fn summary_rows(outcome: &Outcome, options: &OrganizeOptions) -> Vec<(String, St
         ("type".to_string(), options.type_name.clone().unwrap_or_default()),
         ("extra_as_unknown".to_string(), u8::from(options.extra_as_unknown).to_string()),
     ];
-    for reason in [
-        SkipReason::MissingPassword,
-        SkipReason::MissingIdentifier,
-        SkipReason::PasswordNotStored,
-    ] {
+    for reason in [SkipReason::MissingPassword, SkipReason::MissingIdentifier] {
         let n = outcome.skip_reasons.get(reason.as_str()).copied().unwrap_or(0);
         summary.push((format!("skipped_{}", reason.as_str()), n.to_string()));
     }
-    for reject in [
-        ValueReject::TooLong,
-        ValueReject::Unstorable,
-        ValueReject::InvalidIp,
-        ValueReject::Redacted,
-    ] {
+    for reject in [ValueReject::TooLong, ValueReject::Unstorable, ValueReject::InvalidIp] {
         let n = outcome.rejects.get(reject.as_str()).copied().unwrap_or(0);
         summary.push((format!("rejected_{}", reject.as_str()), n.to_string()));
     }
@@ -1153,13 +1117,6 @@ pub fn print_summary(outcome: &Outcome) {
     }
     if !outcome.skip_reasons.is_empty() {
         println!("skip reasons: {}", format_counts(&outcome.skip_reasons));
-    }
-    if outcome.skip_reasons.get(SkipReason::PasswordNotStored.as_str()).copied().unwrap_or(0) > 0 {
-        println!(
-            "hint: those records have no retained password (vault scanned with \
-             --no-store-secrets, or legacy hash-only rows); rescan the files with \
-             `scan --force` without --no-store-secrets to organize them"
-        );
     }
     if outcome.pruned_values > 0 {
         println!(
@@ -1585,41 +1542,42 @@ mod tests {
         }
     }
 
-    /// A value the vault did not retain is never imported: a withheld password
-    /// makes the record a skip, withheld non-password values are dropped.
+    /// `[REDACTED]` gets no special treatment: a password that is literally
+    /// that text is imported exactly as stored, and so is any other value.
     #[test]
-    fn redacted_values_are_never_imported() {
-        let withheld_password = fields(&[
+    fn placeholder_text_is_imported_verbatim() {
+        let literal_password = fields(&[
             ("domain", "example.com"),
             ("email", "alice@example.com"),
-            ("password", REDACTED),
+            ("password", "[REDACTED]"),
         ]);
-        let plan = plan_record(&withheld_password, &PlanOptions::default());
-        assert_eq!(plan.skip, Some(SkipReason::PasswordNotStored));
-        assert!(plan.rows.is_empty());
-        assert_eq!(plan.rejects.get(ValueReject::Redacted.as_str()).copied(), None);
-        assert_eq!(SkipReason::PasswordNotStored.as_str(), "password_not_stored");
+        let plan = plan_record(&literal_password, &PlanOptions::default());
+        assert_eq!(plan.skip, None, "a literal [REDACTED] password is a password");
+        assert_eq!(plan.rows.len(), 1);
+        assert_eq!(plan.rows[0].values.password, "[REDACTED]");
+        assert_eq!(plan.rows[0].type_name, "DOMAIN_EMAIL_PASSWORD");
+        assert!(plan.rejects.is_empty(), "no value may be rejected for its text");
 
-        // A withheld identifier is dropped; the record is still importable if
-        // another identifier survives.
-        let withheld_username = fields(&[
-            ("email", "alice@example.com"),
-            ("username", REDACTED),
+        // The same applies to identifiers and to unknown values.
+        let literal_identifier = fields(&[
+            ("username", "[REDACTED]"),
             ("password", "s3cret"),
+            ("unknown", "[REDACTED]"),
         ]);
-        let plan = plan_record(&withheld_username, &PlanOptions::default());
+        let plan = plan_record(&literal_identifier, &PlanOptions::default());
         assert_eq!(plan.skip, None);
-        assert_eq!(plan.rows[0].values.username, "");
-        assert_eq!(plan.rows[0].values.email_address, "alice@example.com");
-        assert_eq!(plan.rejects.get(ValueReject::Redacted.as_str()).copied(), Some(1));
+        assert_eq!(plan.rows[0].values.username, "[REDACTED]");
+        assert_eq!(plan.rows[0].values.unknown, "[REDACTED]");
+        assert_eq!(plan.rows[0].type_name, "USERNAME_PASSWORD");
 
-        // A withheld identifier that was the only one leaves nothing to log in with.
-        let only_redacted = fields(&[
-            ("username", REDACTED),
+        // Duplicate placeholder values still collapse per field, like any
+        // other equal value (one row per distinct value, never per occurrence).
+        let repeated = fields(&[
+            ("email", "[REDACTED]"),
+            ("email", "[REDACTED]"),
             ("password", "s3cret"),
         ]);
-        let plan = plan_record(&only_redacted, &PlanOptions::default());
-        assert_eq!(plan.skip, Some(SkipReason::MissingIdentifier));
+        assert_eq!(plan_record(&repeated, &PlanOptions::default()).rows.len(), 1);
     }
 
     /// The organizer explodes values; it never joins them.  A source value that

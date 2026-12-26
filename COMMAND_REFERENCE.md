@@ -772,11 +772,13 @@ datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra
   |---|---|
   | `missing_password` | The record holds no recognized password at all. |
   | `missing_identifier` | No email address, username, or phone survives (a password alone is not importable). |
-  | `password_not_stored` | The vault holds a password but did not retain it (`--no-store-secrets`, or legacy hash-only rows). The `[REDACTED]` placeholder is **never** imported as a credential; the summary adds a hint to rescan those files with `scan --force` and retention on. |
 
-  Values the vault withholds are handled per value: a withheld password makes
-  the record a `password_not_stored` skip, a withheld non-password value is
-  dropped and counted under `rejected_value_redacted`.
+- **Values are imported verbatim.** Whatever text the vault returns is written
+  to the artifact as-is. There is no filtering of the vault's `[REDACTED]`
+  placeholder: a password (or email, username, …) that is literally
+  `[REDACTED]` in the source is imported as that text, and a vault scanned with
+  `--no-store-secrets` therefore imports its placeholders verbatim as well.
+  Only the two contract rules above can turn a record into a skip.
 - **Multi-value fields explode.** Two emails produce two rows, never one
   joined cell; no cell ever contains ` | `. Values are deduplicated per field
   the way Frappe compares them: domain, email, and IP ignore case; everything
@@ -789,10 +791,11 @@ datavault --vault <VAULT> organize --output <FILE> --type EMAIL_PASSWORD --extra
   names are verified against the Frappe app's `TYPE_FIELDS`.
 - **Value normalization.** Non-password values are trimmed, passwords keep
   their whitespace exactly. Blank values are absent. NUL characters, values
-  longer than 140 characters (characters, not bytes), unparseable IPv4/IPv6
-  values, and withheld `[REDACTED]` values are rejected or withheld and
+  longer than 140 characters (characters, not bytes), and unparseable
+  IPv4/IPv6 values cannot be stored by Frappe, so they are rejected and
   counted per reason (`rejected_value_too_long`, `rejected_value_unstorable`,
-  `rejected_value_invalid_ip`, `rejected_value_redacted`) — never echoed.
+  `rejected_value_invalid_ip`) — never echoed. No value is rejected for its
+  text.
 - **Atomic replacement.** Rows stream into a hidden staging file beside the
   output in batches of 10,000, so peak memory stays flat however many rows a
   vault produces. The staging file is flushed, closed, and only then renamed

@@ -1603,72 +1603,105 @@ fn organize_caps_expansions() {
     }
 }
 
-/// A vault scanned with `--no-store-secrets` holds `[REDACTED]` instead of
-/// passwords.  The organizer must never import that placeholder as a
-/// credential: the record becomes a skip with reason `password_not_stored`,
-/// and the artifact contains no row at all.
+/// `[REDACTED]` is ordinary text: a source password that is literally that
+/// string is imported exactly, and a vault scanned with `--no-store-secrets`
+/// imports its placeholders verbatim too.  No value is filtered for its text.
 #[test]
-fn organize_never_imports_a_withheld_password() {
-    let tmp = TempDir::new("organizeredacted");
+fn organize_imports_placeholder_text_verbatim() {
+    let tmp = TempDir::new("organizeplaceholder");
     let corpus = tmp.sub("corpus");
+    const LITERAL: &str = "[REDACTED]";
     fs::write(
         corpus.join("a.log"),
         format!(
-            "site={ORG_DOMAIN},email={ORG_EMAIL_A},password={ORG_PASSWORD}\n\
-             site={ORG_OTHER_DOMAIN},user={ORG_USERNAME},password={ORG_PASSWORD}\n"
+            "site={ORG_DOMAIN},email={ORG_EMAIL_A},password={LITERAL}\n\
+             site={ORG_OTHER_DOMAIN},email={ORG_EMAIL_B},password={ORG_PASSWORD}\n"
         ),
     )
     .unwrap();
     let vault = tmp.path().join("vault");
     let logs = tmp.sub("logs");
-    let mut h = spawn_scan(&vault, &corpus, &logs, &["--no-store-secrets", "-j", "1"]);
-    let status = wait_exit(&mut h.child, Duration::from_secs(120), "no-store scan");
-    assert!(status.success(), "scan exited with {status}");
 
-    let out_db = tmp.path().join("import.sqlite");
-    let (ok, stdout, stderr) = run_dv(&vault, &["organize", "--output", out_db.to_str().unwrap()]);
-    assert!(ok, "organize failed: {stdout}{stderr}");
-    assert!(
-        stdout.contains("password_not_stored=2"),
-        "both records must be reported as withheld: {stdout}"
-    );
-    assert!(
-        stdout.contains("no retained password") && stdout.contains("scan --force"),
-        "the summary must explain how to organize those records later: {stdout}"
-    );
-    for value in org_corpus_sensitive() {
-        assert!(!stdout.contains(value) && !stderr.contains(value), "no values in the summary");
+    // 1) Retention on: the literal is a real stored password.
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "literal scan");
+    assert!(status.success(), "scan exited with {status}");
+    {
+        let conn = db(&vault);
+        let retained: i64 = count_where(
+            &conn,
+            "SELECT COUNT(*) FROM field_dictionary
+             WHERE category = 7 AND ciphertext IS NOT NULL",
+        );
+        assert_eq!(retained, 2, "both passwords must be retained exactly");
     }
 
+    let out_db = tmp.path().join("literal.sqlite");
+    let (ok, stdout, stderr) = run_dv(&vault, &["organize", "--output", out_db.to_str().unwrap()]);
+    assert!(ok, "organize failed: {stdout}{stderr}");
     let art = Connection::open(&out_db).unwrap();
     assert_eq!(
         artifact_scalar(&art, "SELECT COUNT(*) FROM frappe_import", &[]),
-        0,
-        "a withheld password must not become an imported credential"
+        2,
+        "both records must be imported"
     );
-    assert_eq!(
-        artifact_scalar(
-            &art,
-            "SELECT COUNT(*) FROM frappe_import WHERE password LIKE '%REDACTED%'",
-            &[]
-        ),
-        0
-    );
-    let reasons: Vec<String> = {
-        let mut stmt = art.prepare("SELECT DISTINCT reason FROM import_skipped").unwrap();
+    let literal_pw: String = art
+        .query_row(
+            "SELECT password FROM frappe_import WHERE email_address = ?1",
+            params![ORG_EMAIL_A],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(literal_pw, LITERAL, "the literal password must be imported as text");
+    let other_pw: String = art
+        .query_row(
+            "SELECT password FROM frappe_import WHERE email_address = ?1",
+            params![ORG_EMAIL_B],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(other_pw, ORG_PASSWORD, "the ordinary password is untouched");
+    let types: Vec<String> = {
+        let mut stmt = art.prepare("SELECT DISTINCT type FROM frappe_import").unwrap();
         stmt.query_map([], |r| r.get::<_, String>(0))
             .unwrap()
             .map(|r| r.unwrap())
             .collect()
     };
-    assert_eq!(reasons, vec!["password_not_stored".to_string()]);
-    assert_eq!(
-        artifact_text(
-            &art,
-            "SELECT value FROM organize_summary WHERE key='skipped_password_not_stored'"
-        ),
-        "2"
+    assert_eq!(types, vec!["DOMAIN_EMAIL_PASSWORD".to_string()]);
+    assert_eq!(artifact_scalar(&art, "SELECT COUNT(*) FROM import_skipped", &[]), 0);
+    for value in org_corpus_sensitive() {
+        assert!(!stdout.contains(value) && !stderr.contains(value), "no values in the summary");
+    }
+
+    // 2) --no-store-secrets: the placeholder is imported verbatim, not skipped.
+    let withheld_vault = tmp.path().join("vault-withheld");
+    let mut h = spawn_scan(&withheld_vault, &corpus, &logs, &["--no-store-secrets", "-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "withheld scan");
+    assert!(status.success(), "scan exited with {status}");
+    let withheld_db = tmp.path().join("withheld.sqlite");
+    let (ok, stdout, stderr) =
+        run_dv(&withheld_vault, &["organize", "--output", withheld_db.to_str().unwrap()]);
+    assert!(ok, "organize failed: {stdout}{stderr}");
+    assert!(
+        !stdout.contains("password_not_stored"),
+        "there is no withheld-password skip any more: {stdout}"
     );
+    let withheld = Connection::open(&withheld_db).unwrap();
+    assert_eq!(
+        artifact_scalar(&withheld, "SELECT COUNT(*) FROM frappe_import", &[]),
+        2,
+        "a --no-store-secrets vault imports its placeholders"
+    );
+    assert_eq!(
+        artifact_scalar(
+            &withheld,
+            "SELECT COUNT(*) FROM frappe_import WHERE password = '[REDACTED]'",
+            &[]
+        ),
+        2
+    );
+    assert_eq!(artifact_scalar(&withheld, "SELECT COUNT(*) FROM import_skipped", &[]), 0);
 }
 
 /// Organizing is read-only for the vault: the table contents are identical
@@ -1937,7 +1970,7 @@ fn organize_artifact_is_a_healthy_usable_database() {
     assert!(!reasons.is_empty(), "the corpus must exercise skip reasons");
     for reason in &reasons {
         assert!(
-            ["missing_password", "missing_identifier", "password_not_stored"].contains(&reason.as_str()),
+            ["missing_password", "missing_identifier"].contains(&reason.as_str()),
             "unexpected skip reason: {reason}"
         );
     }

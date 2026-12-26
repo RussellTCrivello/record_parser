@@ -393,7 +393,10 @@ release-mode suite, and a scale A/B against the previous commit.
 
 ### Defects found and fixed
 
-1. **`[REDACTED]` could be imported as a password.** A vault scanned with
+1. **`[REDACTED]` could be imported as a password.** *(Superseded by the
+   addendum below: this filtering was removed at the owner's request — values
+   are now imported verbatim, and only the password/identifier contract can
+   produce a skip.)* A vault scanned with
    `--no-store-secrets` returns the placeholder `[REDACTED]` for sensitive
    values, and the organizer wrote it into `frappe_import.password` — Frappe
    would have created entries whose password is the literal string. Now a
@@ -421,11 +424,11 @@ batches of 10,000 instead of being accumulated in memory.
 | Build (debug/release) | `cargo build --offline`, `cargo build --offline --release` | Pass, 0 warnings |
 | Organizer unit tests | `cargo test --offline --bin datavault organize` | **16 passed** |
 | Full suite (debug) | `cargo test --offline` | **78 passed** (54 unit + 2 migration + 20 regression + 2 report) |
-| Full suite (release) | `cargo test --offline --release` | **78 passed** |
+| Full suite (release) | `cargo test --offline --release` | **78 passed** at the time. Not reproducible in this sandbox on any commit, this one included — see the third-pass addendum's note on the two pre-existing timing tests |
 | Strict lint proxy | `cargo check --all-targets` with `unused_qualifications`, `trivial_casts`, `trivial_numeric_casts`, `single_use_lifetimes`, `elided_lifetimes_in_paths`, `variant_size_differences`, `unused_import_braces` | 0 warnings in `src/organize.rs` and `tests/regression_e2e.rs` |
 | Type table | `type_table()` vs the Frappe app's `TYPE_FIELDS` | 56/56 identical, plus a round trip over **all 56 types** in both directions (derive and force/prune): `every_frappe_type_derives_and_prunes` |
-| Mutation testing (non-vacuity) | four deliberate regressions, each reverted | M1 import `[REDACTED]` → 1 unit + 1 e2e fail; M2 join multi-values → 5 unit + 2 e2e fail; M3 ignore `--max-expansions` → 1 unit + 1 e2e fail; M4 drop the staging file → 1 unit + 2 e2e fail |
-| Withheld passwords | e2e `organize_never_imports_a_withheld_password` (`--no-store-secrets` vault) | 0 rows, `password_not_stored=2`, hint printed, artifact free of `[REDACTED]` |
+| Mutation testing (non-vacuity) | four deliberate regressions, each reverted | M1 import `[REDACTED]` → 1 unit + 1 e2e fail *(the M1 mutation is now the shipped behaviour; see the third-pass addendum)*; M2 join multi-values → 5 unit + 2 e2e fail; M3 ignore `--max-expansions` → 1 unit + 1 e2e fail; M4 drop the staging file → 1 unit + 2 e2e fail |
+| Withheld passwords *(superseded)* | e2e `organize_never_imports_a_withheld_password` (`--no-store-secrets` vault) | 0 rows, `password_not_stored=2`, hint printed, artifact free of `[REDACTED]`. Superseded by the third-pass addendum: the test is now `organize_imports_placeholder_text_verbatim` and both rows are imported |
 | Vault unchanged | e2e `organize_leaves_the_vault_unchanged` | Table counts, record sums, meta and integrity identical before/after; artifact provenance matches the vault's stored paths and lines |
 | No values printed | e2e `organize_prints_no_values_under_any_flag` | Six flag variants (incl. `--extra-as-unknown`, `--type`, `--max-expansions`, `--dry-run`, `--quiet`) leak nothing; `--quiet` prints nothing; every `organize_summary` value is a count or fixed token; a filter matching nothing still yields a valid empty artifact |
 | Artifact health | e2e `organize_artifact_is_a_healthy_usable_database` | `PRAGMA integrity_check` = ok, no FK violations, `EXPLAIN QUERY PLAN` uses `idx_frappe_import_source`, skip reasons are a closed set, all three tables/columns exact |
@@ -455,3 +458,43 @@ and `crates.io` are unreachable, and no `rustc-bin-clippy`/`clippy-bin` wheel
 exists). The substitute is the strict rustc lint set above plus a manual
 review; run `cargo clippy --all-targets` and `cargo fmt --check` on a host with
 a full toolchain before release.
+
+## Addendum — 2026-12-26 (third pass): `[REDACTED]` is imported verbatim
+
+The second-pass filter that skipped records whose password was the literal
+string `[REDACTED]` has been **removed at the owner's explicit request**. It
+was also factually wrong for retained data: a source line
+`password=[REDACTED]` is stored with its ciphertext intact
+(`field_dictionary.category = 7 AND ciphertext IS NOT NULL`), and the filter
+discarded a real credential on the strength of its text alone.
+
+Current behaviour: **values are imported exactly as the vault returns them.**
+
+- A password (or email address, username, phone, IP, unknown value) that is
+  literally `[REDACTED]` is written to the artifact as that text, with the
+  normal type derivation and no reject count.
+- A vault scanned with `--no-store-secrets` returns `[REDACTED]` for values it
+  did not retain; those placeholders are now imported verbatim too.
+- `ValueReject::Redacted`, `SkipReason::PasswordNotStored`, the
+  `password_not_stored` summary key, the `rejected_value_redacted` counter and
+  the "rescan with `scan --force`" hint are gone. The only skip reasons remain
+  `missing_password` and `missing_identifier` — the two rules of the Frappe
+  contract (a credential needs a password and a login identifier).
+
+| Check | Command | Result |
+|---|---|---|
+| Unit tests | `cargo test --offline --bin datavault organize` | **16 passed** (`placeholder_text_is_imported_verbatim` replaced the old skip test) |
+| End-to-end | `cargo test --offline --test regression_e2e organize` | **8 passed** (`organize_imports_placeholder_text_verbatim` covers both a retained literal and a `--no-store-secrets` vault: 2 rows imported each, 0 skips) |
+| Full suite | `cargo test --offline` | **78 passed**, 0 failed |
+| Manual check (retention on) | `password=[REDACTED]` → `organize` | 1 row, `password = [REDACTED]`, `type = DOMAIN_EMAIL_PASSWORD`, 0 skips |
+| Manual check (`--no-store-secrets`) | same corpus | 2 rows, `password = [REDACTED]`, 0 skips |
+| Release build | `cargo build --offline --release` | Pass, 0 warnings (1m 20s, fresh target) |
+| Strict lint proxy (final code) | same rustc lint set as the second pass, `--all-targets` | 0 warnings in `src/organize.rs` and `tests/regression_e2e.rs`; the 57 crate-wide hits in other files are byte-identical to base `10d8690` (36 `ingest.rs`, 11 `main.rs`, 6 `stats.rs`, 2 `recognize.rs`, 1 `search.rs`, 1 `pipeline.rs`) |
+| Release suite (known flake) | `cargo test --offline --release` | 76 of 78 pass. `pause_resume_cancel_then_recovery_scan` and `sigkill_interruption_recovers_without_false_success` fail in release, **and fail identically on base `10d8690`** with `--test-threads=1`. Both are pre-existing scan-timing races, unrelated to `organize`: a 24-file corpus finishes in release before the test's 3 s pause window elapses, so the scan reaches `state = 1` (completed) instead of the cancelled state the test asserts. They pass when run in isolation in both trees, and the whole suite passes in debug |
+| Help text | `datavault organize --help` vs `COMMAND_REFERENCE.md` | Identical apart from an invisible trailing space after `datavault-organize` in the real output |
+
+Consequence, stated plainly: the organizer no longer distinguishes a real
+`[REDACTED]` credential from the placeholder of a non-retaining vault — both
+are written as `[REDACTED]`. A Frappe import from a `--no-store-secrets` vault
+will therefore contain placeholder passwords. Rescan with retention on
+(`scan --force`, without `--no-store-secrets`) if exact values are wanted.

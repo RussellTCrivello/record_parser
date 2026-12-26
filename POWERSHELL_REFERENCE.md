@@ -276,15 +276,16 @@ The artifact contains `frappe_import` (columns `row_id`, `source_record_id`,
 `import_skipped` (`skip_id`, `source_record_id`, `reason`) and
 `organize_summary` (`key`, `value`). A row is produced only when the record
 has a password and at least one login identifier; no cell ever holds a joined
-list. Records without a password, without an identifier, or whose password the
-vault did not retain are written to `import_skipped` with the reason
-`missing_password`, `missing_identifier`, or `password_not_stored` — the
-`[REDACTED]` placeholder of a `--no-store-secrets` vault is never imported as a
-password. Rows stream into a staging file (batched) and the destination is
-replaced only after the artifact is complete. On Unix the artifact is created owner-only (`0600`) because it holds
-plaintext passwords. The command prints counts and reasons only — never a value. Exit codes:
-`0` success, `1` vault cannot be opened or artifact cannot be written, `2`
-invalid option value.
+list. Records without a password or without an identifier are written to
+`import_skipped` with the reason `missing_password` or `missing_identifier`.
+Values are imported verbatim: a password that is literally `[REDACTED]` is
+imported as that text, and a `--no-store-secrets` vault imports its
+placeholders the same way. Rows stream into a staging file (batched) and the
+destination is replaced only after the artifact is complete. On Unix the
+artifact is created owner-only (`0600`) because it holds plaintext passwords.
+The command prints counts and reasons only — never a value. Exit codes: `0`
+success, `1` vault cannot be opened or artifact cannot be written, `2` invalid
+option value.
 
 ---
 
