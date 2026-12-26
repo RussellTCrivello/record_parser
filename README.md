@@ -243,11 +243,23 @@ written through a staging file, so a failed run never damages an existing output
 python .\tools\verify_frappe_compat.py --upstream ..\Datavault --artifact .\import.sqlite
 ```
 
+**[docs/RUNBOOK_WINDOWS_TO_DEBIAN.md](docs/RUNBOOK_WINDOWS_TO_DEBIAN.md) is the
+step-by-step version**: build and organise on the workstation, carry one file to
+the server, check it, import it, watch it, resume it, and delete it. Read that
+before the first real load.
+
 ```bash
 # on the site; copy the artifact to the server first
+bench --site <site> execute datavault.db_import.artifact_summary \
+  --kwargs "{'source_path': '/srv/datavault/import.sqlite'}"
+
 bench --site <site> execute datavault.db_import.import_database \
   --kwargs "{'source_path': '/srv/datavault/import.sqlite', 'import_type': 'insert', 'batch_size': 5000, 'background': True}"
 ```
+
+The first call is *Check artifact*: the app reports the file's row count, its
+`format` marker (`frappe_import/1`, which it refuses to guess at), the organizer's
+own summary, and the records that could not become rows, by reason.
 
 Reading the artifact is not what limits an import: 200,074 rows scan at ~466,000
 rows/s (2.1 µs per row), so a million rows cost about two seconds of reading

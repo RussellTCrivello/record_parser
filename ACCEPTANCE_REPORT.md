@@ -915,3 +915,27 @@ above. No real bench site was created: the reader and provider are the app's own
 code, but site permissions, the long queue and `bench migrate` state are outside
 this record.
 
+### Addendum follow-up — 2026-12-26, upstream 2.1.1
+
+The consuming app moved from `26d2aee` (2.1.0) to `90bebc7` (2.1.1) while this
+branch was open. 2.1.1 pins the artifact contract to *this* project's DDL and
+reads the organizer's audit tables, so the audit was extended rather than merely
+re-pinned:
+
+* `organize_summary` must name `format = frappe_import/1` — the app refuses a
+  marker it does not know — and every key it reports must be present;
+  `import_skipped` must hold only reasons from its closed set, with counts that
+  agree with the summary.
+* The negative control is asserted: `frappe_import/999` is refused by the app's own
+  `unsupported_format()`.
+* With `--upstream`, the audit runs the app's own `artifact_summary()` (the *Check
+  artifact* preflight) over the file in a child interpreter and compares its
+  answer with the audit's own: identical on the 200,074-row corpus.
+* The sample generator now writes the full 19-key summary the organizer writes;
+  before, it wrote a single `rows` key, which hid the marker from the offline
+  checks.
+
+Measured: 332 checks offline, 367 on the 74-row sample, 368 on the 200,074-row
+artifact, 386 with the CSV and XLSX sections — all `0 failed`, against 2.1.1.
+`docs/RUNBOOK_WINDOWS_TO_DEBIAN.md` is added as the operator's procedure.
+

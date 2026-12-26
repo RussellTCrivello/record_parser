@@ -8,8 +8,8 @@ Verified against a specific checkout of
 
 | | |
 |---|---|
-| Commit | `26d2aeef165df034a989a3c2337c2dbe4927d14e` (2026-12-26, branch `arena/36ae063e-datavault`) |
-| App version (`CHANGELOG.md`) | `2.1.0` |
+| Commit | `90bebc70f2351e321c163cc0c534d8bdb55d06cd` (2026-12-26, branch `arena/36ae063e-datavault`) |
+| App version (`CHANGELOG.md`) | `2.1.1` (2.1.0 added the reader; 2.1.1 pinned the contract to this project's DDL and made it read the organizer's audit tables) |
 | Supported databases | MariaDB 11.8 / 11.4 / 10.11 · PostgreSQL 18 / 16 / 14 |
 | Supported databases: SQLite | **refused at installation** — but read as an import file |
 | DocTypes | `Datavault Entry` plus eight value DocTypes |
@@ -34,12 +34,19 @@ document used to describe is now the **fallback** for sites older than 2.1.0.
 
 So "compatible" means: the artifact's table, columns, order, value rules and
 per-row projection are the ones that reader expects, and its per-row output is
-accepted by the provider. **Verified against the pinned commit: 359–379 checks
-depending on the sections run, 0 failed**, including 24 checks that reproduce the
-reader itself — its column order, its integer `row_id`, its paged `row_id` scan,
+accepted by the provider. **Verified against the pinned commit: 332–386 checks
+depending on the sections run, 0 failed**, including 29–32 checks that reproduce
+the reader itself — its column order, its integer `row_id`, its paged `row_id` scan,
 its `row_to_import` projection (our mirror of it matches the app's on every
 sampled row), its read-only open, and a 200,074-row throughput run at
 **466,459 rows/s**.
+
+2.1.1 adds the part an operator actually touches: the artifact names its own
+format (`format = frappe_import/1` in `organize_summary`), the app refuses a marker
+it does not know, and it reads both audit tables (`organize_summary`,
+`import_skipped`) so a run can be described before it starts. That preflight —
+`artifact_summary()`, the command line's *Check artifact* — now runs in this audit
+too, and on our file it returns exactly what we compute independently.
 
 What this pass also did: removed the browser page the earlier rounds carried
 (§12), and changed the artifact's layout — 16 KiB pages, no secondary index —
@@ -106,6 +113,19 @@ first, because `db_import` reads it from the server's filesystem:
 bench --site <site> execute datavault.db_import.import_database \
   --kwargs "{'source_path': '/srv/datavault/import.sqlite', 'import_type': 'insert', 'batch_size': 5000, 'background': True}"
 ```
+
+Before the import, ask the app what it sees — this is *Check artifact* on the
+Desk page, and it reads no stored value:
+
+```bash
+bench --site <site> execute datavault.db_import.artifact_summary \
+  --kwargs "{'source_path': '/srv/datavault/import.sqlite'}"
+```
+
+It reports `rows`, `first_row_id`/`last_row_id`, the 15 `columns`, `format`, the
+organizer's own `summary`, and `skipped` by reason. The full walkthrough, from a
+Windows build to the server import, is
+[RUNBOOK_WINDOWS_TO_DEBIAN.md](RUNBOOK_WINDOWS_TO_DEBIAN.md).
 
 Older sites (before 2.1.0) have no `db_import`; for those the spreadsheet
 fallback still works:
@@ -332,6 +352,39 @@ the app:
 * Empty cells stay empty, at one value per row (fields are exploded upstream), so
   no row carries a joined list that the provider would have to reject.
 
+### 8.1 What the operator sees before a run
+
+2.1.1 reads two tables the organizer already writes, so a run can be judged
+before it starts:
+
+| Table | Holds | Read by the app as |
+|---|---|---|
+| `organize_summary` | counts and names only: `format`, `records_read`, `records_organized`, `records_skipped`, `rows_written`, `rows_planned`, `rows_capped`, `records_capped`, `values_pruned`, `record_limit_reached`, `max_expansions`, `type`, `extra_as_unknown`, `skipped_*`, `rejected_*` | the run's own audit, shown back verbatim |
+| `import_skipped` | one row per record that could not become a row, with a value-free `reason` (`missing_password`, `missing_identifier`) | `skipped.total` and a breakdown by reason |
+
+`format` is the one field with teeth. The producer writes `frappe_import/1`; the
+app refuses any marker it does not know, with the marker named in the message,
+because a future format may change what a column *means* rather than its name. A
+file without the marker (trimmed or hand-made) is still read, so the guard costs
+nothing when it is absent. This audit asserts all three cases: our marker is
+present and accepted, the summary carries every key the reader reports, the skip
+counts agree with `import_skipped`, and — the negative control — a bogus marker
+(`frappe_import/999`) is refused by the app's own matcher.
+
+The single command that exercises all of this is the app's `artifact_summary()`,
+which is what *Check artifact* on the Desk page calls:
+
+```bash
+bench --site <site> execute datavault.db_import.artifact_summary \
+  --kwargs "{'source_path': '/srv/datavault/import.sqlite'}"
+```
+
+With `--upstream` this audit runs that same function on the artifact in a child
+interpreter (against a Frappe stub, since it touches no DocType on this path) and
+compares its answer — `rows`, `first_row_id`, `last_row_id`, `columns`,
+`value_columns`, `format`, `skipped` — with what it computed independently. On the
+200,074-row corpus the two agree exactly.
+
 Provenance is keyed by default, which matters because the artifact leaves the
 machine: a scan stores `hmac:<hex>` path identifiers unless it was run with
 `--keep-source-paths`, so `source_path` names no real directory on the server and
@@ -358,15 +411,15 @@ combination type and every value rule, cheap enough for the battery) and a
 |---|---|---|---|
 | `contract` | 291 | pass | labels, 21 header spellings, 56 types (and their order in the `type` Select), 140-char limit, value DocTypes, formula/XML conventions, our converter's escaping, our artifact's column set, our organizer's constant |
 | `artifact` | 21 / 31 | pass | every row analysed by the app's `analyze_import_row`: **0 refused**, types match, values identical after the app's own normalisation, no joined cells, no over-long cells |
-| `import` | 24 | pass | the whole-database reader: table name, our columns equal its `ARTIFACT_COLUMNS` in order, `row_id` declared INTEGER, `integrity_check` ok, no journal/WAL sidecar, its exact paged query runs, the plan is a rowid range scan with no sort, `COUNT/MIN/MAX` cost, dense row ids, our mirror of `row_to_import` equals the app's on every sampled row, every projected row imports cleanly, a `chmod 0444` copy reads identically, throughput, and the batch-size knob |
+| `import` | 29–32 | pass | the whole-database reader: table name, our columns equal its `ARTIFACT_COLUMNS` in order, `row_id` declared INTEGER, `integrity_check` ok, no journal/WAL sidecar, its exact paged query runs, the plan is a rowid range scan with no sort, `COUNT/MIN/MAX` cost, dense row ids, our mirror of `row_to_import` equals the app's on every sampled row, every projected row imports cleanly, a `chmod 0444` copy reads identically, throughput, the batch-size and job-timeout knobs, the `format` marker (plus a negative control: a bogus marker is refused), every summary key the reader reports, skip reasons against its closed set, the summary's skip counts against `import_skipped`, and — with a checkout — the app's own `artifact_summary()` returning the same answer this audit computes |
 | `csv` | 14 | pass | 74 rows through `read_csv_rows` + the analyzer: 0 errors, 0 unsupported columns, every cell arrives unchanged |
 | `xlsx` | 5 | pass | 74 rows, 9 columns, 0 formula cells, every cell arrives unchanged |
 | `selftest` | 18 | pass | 9 row-level and 3 header-level **negative controls** (a 141-character password, a NUL, a bad IP, an irrelevant field, a wrong type, a missing identifier, unknown-only, an invalid type name, a missing password, an unmapped column, a duplicate header, conflicting IDs), plus 4 checks that the rules matter: unprotected `'=1+1` really does change, protecting it restores it, a control character is legal in CSV, and the same value is refused for XLSX |
 | `drift` | 4 | pass | the committed fixtures equal what this checkout generates; the checkout is the pinned commit; the value-rules fixture is byte-identical to 2.0.0's |
 | `collation` | 2 | pass | MariaDB 3 rows in 3 groups, PostgreSQL 0 (the documented difference) |
-| **total** | **359 / 360 / 379** | **0 failed** | 359 on the 74-row sample with every section, 360 on the 200,074-row artifact alone, 379 on a 50,000-row artifact with the CSV and XLSX sections too |
+| **total** | **332 / 367 / 368 / 386** | **0 failed** | 332 offline without a checkout, 367 on the 74-row sample, 368 on the 200,074-row artifact, 386 on the 74-row sample with the CSV and XLSX sections too |
 
-Without a checkout the same script runs the 291 contract checks plus the 23
+Without a checkout the same script runs the 291 contract checks plus the 29
 `import` checks against the committed contract fixture, and a `projection` section
 (10 checks) that converts the artifact to CSV and XLSX and reads both back with
 the standard library: artifact → file → cells is an identity. That is what the
@@ -398,22 +451,6 @@ collation report. `--rows N` pads it for throughput runs.
   a database round trip.
 * **Their import throughput.** Only the artifact's share of it was measured here
   (§8); the per-row provider cost is theirs and depends on the site.
-### 8.1 What is *not* proven here, and how to prove it
-
-* **The Rust that writes the artifact.** There is no Rust toolchain in the
-  environment that produced this audit, so `src/organize.rs` is covered by its own
-  unit tests (`cargo test`) and by the value-rules fixture — but the artifact
-  rows above were generated by the fixture generator, not by a compiled binary.
-  Run `cargo test` and then the PowerShell sequence in §3 on your machine; the
-  `--artifact` section then analyses your rows.
-* **A real Frappe site.** No bench site was created here. The app's analyzer is
-  the same code Data Import calls (`import_provider.DatavaultEntryImportProvider`
-  → `import_utils.analyze_import_row`), so row-level acceptance is settled, but
-  desk permissions, file upload limits and the `bench migrate` state of a
-  particular site are outside this audit.
-* **MariaDB/PostgreSQL themselves.** The collation analysis is a documented
-  approximation of their comparison rules (case + accents + trailing spaces), not
-  a database round trip.
 
 ---
 
@@ -431,7 +468,7 @@ git diff .\tests\fixtures\        # empty means no rule change
 
 # then the full audit, and the battery (stage 17 runs the offline part)
 python .\tools\verify_frappe_compat.py --upstream ..\Datavault
-python .\tools\verify_extract.py
+python .\tools\verify_extract.py   # stage 17 runs the offline part
 $env:DATAVAULT_UPSTREAM = "..\Datavault"    # makes stage 17 use the app's code
 python .\tools\verify_extract.py
 ```

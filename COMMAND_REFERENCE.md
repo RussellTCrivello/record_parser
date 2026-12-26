@@ -876,9 +876,18 @@ The Frappe `Datavault` app (2.1.0+) reads this artifact directly through
 every row validated by the app's own import provider:
 
 ```bash
+# what the app sees: rows, format marker, the organizer's summary, skipped records
+bench --site <site> execute datavault.db_import.artifact_summary \
+  --kwargs "{'source_path': '/srv/datavault/import.sqlite'}"
+
 bench --site <site> execute datavault.db_import.import_database \
   --kwargs "{'source_path': '/srv/datavault/import.sqlite', 'import_type': 'insert', 'batch_size': 5000, 'background': True}"
 ```
+
+`organize_summary` carries `format = frappe_import/1`; the app refuses a marker it
+does not know and reads `import_skipped` to report why records were left out. The
+whole Windows-to-Debian sequence, including the preflight, is
+[docs/RUNBOOK_WINDOWS_TO_DEBIAN.md](docs/RUNBOOK_WINDOWS_TO_DEBIAN.md).
 
 Use `batch_size` 5000 (the app's cap) rather than its default 500, `background`
 so a dropped session cannot interrupt a long load, and `start_after` to resume at
