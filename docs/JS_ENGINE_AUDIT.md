@@ -167,6 +167,45 @@ oracle:
 | rejections | comment lines, identifier-only lines, URL-only lines and blank lines store nothing — no invented records. |
 | streaming | `processChunks()` accepts a sync or async iterable and holds back a trailing `\r` at a chunk boundary, so CRLF is never split across chunks. |
 
+## The repaired build (2.1.0)
+
+`web/CredExtract_Pro_2.1.0.html` is generated from the oracle by
+`tools/patch_oracle.py` — one patch per defect, each asserted to apply exactly
+once, so a change to the baseline fails the generator instead of producing a
+half-patched build. The oracle itself is never edited: a baseline that moves
+cannot show an improvement.
+
+| build | cases | passed | failed | invariant violations |
+| --- | --- | --- | --- | --- |
+| `vendor/oracle/CredExtract_Pro_Advanced.html` (2.0.0) | 33 | 14 | 19 | 28 |
+| `web/CredExtract_Pro_2.1.0.html` (2.1.0) | 33 | **33** | **0** | **0** |
+
+Nine patches, in the order the failures were diagnosed:
+
+| # | defect | fix |
+| --- | --- | --- |
+| D1 | a space after a URL is not a delimiter | probe the **first token** of the remainder, and accept a username when an explicit URL anchors the structure |
+| D2 | a comma after a URL is not a delimiter | when the URL match swallows the whole line, re-read it ending at the first comma |
+| D3 | two identifiers collapsed into a password, marked `VALID` | a password may not contain a second identifier: such a line becomes `AMBIGUOUS` / `NEEDS_REVIEW` with nothing chosen |
+| D4 | an IPv4 address eaten as line-number noise | a numeric prefix must be followed by whitespace or a non-digit |
+| D5 | compact `URL:EML:PASS` unlabelled | loose label fallback, used only when the strict reading finds fewer than two labels |
+| D6 | a malformed or userinfo URL prefix sinks the line | keep the broken prefix as an invalid URL, parse the remainder, keep the URL verbatim |
+| D7 | a port-less or no-URL reading competes with the better one | analysis order: alternatives are fallbacks, not rivals |
+| D9 | a weaker reading of the same credential counted as a conflict | a reading that loses only the URL is not a competing credential |
+| D10 | `query`/`fragment` keep `?`/`#` | strip the delimiter, matching the artifact |
+
+D8 was merged into D6 once the diagnosis showed one cause (a URL prefix this
+parser cannot model) behind both symptoms.
+
+```powershell
+python .	ools\patch_oracle.py --check    # do the patches still apply?
+python .	ools\patch_oracle.py            # regenerate web\CredExtract_Pro_2.1.0.html
+node .	oolsudit_js_engine.mjs --engine .\web\CredExtract_Pro_2.1.0.html
+```
+
+The battery prints both results side by side, so the improvement is measured on
+every run rather than remembered.
+
 ## Comparison with the Rust engine
 
 Both implementations were run over the same 33 cases; the Rust side is asserted
@@ -185,8 +224,11 @@ than by this harness, so the comparison below is by case, not by shared code.
 
 ## How to use this harness from now on
 
-1. Fix D1–D4 in the HTML; the case table already pins each one, so the audit
-   exits 0 when they are fixed and no test needs rewriting.
+1. ~~Fix D1–D4 in the HTML~~ — done in `web/CredExtract_Pro_2.1.0.html`, which
+   audits at 33/33. The case table pinned each defect, so no case needed
+   rewriting to accommodate the fixes. Those fixes belong in the browser
+   application upstream of this copy; the generator records exactly what each
+   one changes.
 2. Keep the harness green as a gate for both implementations: it is the only
    check that runs without a Rust toolchain and without a browser.
 3. When a new rule is agreed, add it to

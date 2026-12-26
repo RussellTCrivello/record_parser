@@ -11,3 +11,5 @@ tests/fixtures/frappe_parity.tsv -text
 migrations/*.sql              -text
 # The browser engine is an oracle: the audit must evaluate identical bytes.
 vendor/oracle/*.html           -text
+# Derived browser build: same bytes everywhere, like the oracle.
+web/*.html                    -text

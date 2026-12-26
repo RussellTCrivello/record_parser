@@ -269,14 +269,19 @@ node tools\audit_js_engine.mjs --verbose  # every case, with observed values
 ```
 
 It needs Node 18+ and nothing else. `docs/JS_ENGINE_AUDIT.md` records the
-findings of the first run: five defects, of which three are corruption rather
-than omission (two identifiers collapsed into a password and reported `VALID`;
-an IPv4 prefix stripped as noise, fabricating a `USERNAME_PASSWORD` record; the
-space-separated `URL EMAIL PASS` form — three of the six primary structures —
-skipped entirely). The parts that agree are the parts worth borrowing: the
-browser engine's registrable-domain logic, its `domain_unresolved=<reason>`
-notes and its domain/audit panes are the review workflow this engine's output
-deserves.
+findings: nine defects, several of them corruption rather than omission — two
+identifiers collapsed into a password and reported `VALID`, an IPv4 prefix
+stripped as noise that fabricated a `USERNAME_PASSWORD` record, and the
+space-separated `URL EMAIL PASS` form (three of the six primary structures)
+skipped entirely.
+
+Those defects are fixed in `web/CredExtract_Pro_2.1.0.html`, which
+`tools/patch_oracle.py` derives from the untouched baseline and which audits at
+**33/33 cases, 0 invariant violations**; the baseline stays at 14/33 on purpose,
+so the improvement is measured on every run instead of remembered. The parts
+that already agreed are the parts worth borrowing: the browser engine's
+registrable-domain logic, its `domain_unresolved=<reason>` notes and its
+domain/audit panes are the review workflow this engine's output deserves.
 
 
 Real dumps are noisy, so the engine harmonises each line before judging it: row

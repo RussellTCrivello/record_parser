@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+### Added (browser build)
+
+- `web/CredExtract_Pro_2.1.0.html` — the browser engine repaired to full
+  contract parity: **33/33 audit cases, 0 invariant violations** (baseline:
+  14/33, 28 violations). It is derived, never hand-edited:
+  `tools/patch_oracle.py` applies one asserted patch per defect, so a change to
+  the vendored baseline fails the generator instead of producing a
+  half-patched build.
+- The nine fixes, each pinned by a case: a space after a URL is a delimiter
+  (D1), a comma after a URL is a delimiter (D2), two identifiers are reported as
+  `NEEDS_REVIEW` instead of being folded into the password and marked `VALID`
+  (D3), an IPv4 address is no longer eaten as line-number noise (D4), compact
+  `URL:EML:PASS` is read as labelled (D5), a malformed or userinfo URL prefix
+  keeps its text and no longer takes the line with it (D6), port-less and
+  no-URL readings became fallbacks instead of rivals (D7), a weaker reading of
+  the same credential is no longer a conflict (D9), and `query`/`fragment` drop
+  the `?`/`#` like the artifact does (D10).
+- The verification battery now audits **both** builds and prints them side by
+  side (`baseline 2.0.0 33 cases: 14 passed … build 2.1.0 33 cases: 33 passed`),
+  as information only, so the Rust pass/fail count stays unambiguous.
+  `REVISION = 6`.
+- The audit's host test learned that an unparseable URL keeps its original and
+  has no hostname by design — silence about it is the defect, not the missing
+  hostname.
+
 ### Fixed
 
 - **`datavault organize` and every organizer test failed on Windows with
