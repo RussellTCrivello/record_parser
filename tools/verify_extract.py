@@ -30,6 +30,10 @@ import time
 
 # --------------------------------------------------------------- reporting
 
+# Bumped whenever the report changes: a pasted run can then be attributed to
+# the script that produced it, which is not otherwise possible.
+REVISION = 4
+
 CHECKS = 0
 FAILURES: list[str] = []
 SKIPPED: list[str] = []
@@ -317,6 +321,7 @@ RECORD_TYPES = {
 
 def section_environment(binary: str, built: bool) -> None:
     section("environment")
+    note(f"battery    rev {REVISION}")
     note(f"platform   {platform.platform()}")
     note(f"python     {sys.version.split()[0]}")
     note(f"cwd        {os.getcwd()}")
@@ -329,6 +334,21 @@ def section_environment(binary: str, built: bool) -> None:
     code, out, _ = run(["git", "-C", ROOT, "status", "--porcelain"])
     changed = len([line for line in out.splitlines() if line.strip()])
     note(f"worktree   {'clean' if changed == 0 else f'{changed} changed files'}")
+    code, branch, _ = run(["git", "-C", ROOT, "rev-parse", "--abbrev-ref", "HEAD"])
+    branch = branch.strip() or "unknown"
+    note(f"branch     {branch}")
+    # A tree behind its own remote, or behind the default branch, explains a
+    # report that disagrees with the code: say it before the checks run.
+    for remote_ref, label in ((f"origin/{branch}", f"origin/{branch}"), ("origin/main", "origin/main")):
+        code, out, _ = run(["git", "-C", ROOT, "rev-list", "--count", f"HEAD..{remote_ref}"])
+        if code != 0:
+            continue
+        behind = int(out.strip() or 0)
+        if behind:
+            check(False, f"the checkout is up to date with {label}", f"{behind} commit(s) behind")
+            note(f"           run `git switch main && git pull`, then re-run this battery")
+        else:
+            note(f"{label:24} up to date")
     note(f"binary     {os.path.relpath(binary, ROOT)}")
     # Checkout settings that change the bytes of files the build embeds: the
     # public suffix list and the parity fixture are compiled in with
@@ -402,10 +422,19 @@ def section_tests() -> None:
             targets_run += 1
         if code != 0:
             # Name the failures: a bare "test failed" is not a report.
-            for name, detail in failing_tests(out)[:12]:
+            failures = failing_tests(out)
+            for name, detail in failures[:12]:
                 fail(f"{label}: {name}", detail)
-            if not failing_tests(out):
+            if not failures:
                 fail(f"{label}: target failed", (err.strip().splitlines() or [""])[-1])
+            # Parallelism hides and invents failures: say which kind this is.
+            solo_code, solo_out, _ = run(["cargo", "test"] + args + ["--", "--test-threads=1"], cwd=ROOT)
+            solo = failing_tests(solo_out)
+            if solo_code == 0:
+                note(f"{label:11} passes with --test-threads=1: the failure is test isolation")
+            else:
+                note(f"{label:11} still fails with --test-threads=1 ({len(solo)} test(s)): "
+                     f"the failure is real on this platform")
         else:
             ok(f"{label}: {passed} passed")
     check(targets_run == len(TEST_TARGETS), f"all {len(TEST_TARGETS)} test targets ran",

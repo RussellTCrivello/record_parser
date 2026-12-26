@@ -4,6 +4,14 @@
 
 ### Added
 
+- `tools/verify_extract.py`, third pass (attribution): the report now stamps
+  its own `battery    rev N`, prints the branch it is running from, and fails a
+  check when the checkout is behind `origin/<branch>` or `origin/main` — a stale
+  tree explains a report that disagrees with the code, and saying so is cheaper
+  than a round trip. When a test target fails it is re-run with
+  `--test-threads=1`, and the report states whether the failure is test
+  isolation or real on that platform.
+
 - `tools/verify_extract.py`, second pass (portability and diagnosis):
   - it runs each test target separately (`--bin datavault`, `--test
     migration_e2e`, `--test regression_e2e`, `--test report_e2e`), so one
