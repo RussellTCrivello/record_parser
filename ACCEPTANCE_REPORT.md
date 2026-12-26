@@ -1,6 +1,8 @@
 # DataVault — Final Acceptance Report
 
-- **Branch / HEAD:** `arena/5e34b5b6-record-parser` @ `6baca40` (linear history:
+- **Current HEAD (this pass):** branch `arena/ad1a88d6-record-parser` @ `5f3f0d6`
+  (see the dated addenda at the end; the sections below record the original pass).
+- **Branch / HEAD of the original pass:** `arena/5e34b5b6-record-parser` @ `6baca40` (linear history:
   `61e0bd3` → `5e9c86c` → `ea3b021` → `5668967` → `2f89306` → `e4a5887` →
   `4f07630` → `2f1ed0e` → `6baca40`). Commit `5e9c86c` was never rewritten.
 - **Full detail source:** `ENGINEERING_CHECKPOINT.md` (per-stage evidence).
