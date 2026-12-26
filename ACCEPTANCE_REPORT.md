@@ -268,3 +268,66 @@ end-to-end kv/JSON records carrying malformed authorities. Suite: **35 + 2 +
 other instance of this class (all others are guarded by `find` results,
 length checks, or fixed hash sizes).
 
+## v2.0.0 release addendum — analytics and data-quality reporting (2026-12-19)
+
+### Scope delivered
+
+- Added `datavault report` with text, JSON, Markdown, and tidy CSV output.
+  It reports summary/quality counts, composite classifications, overlapping
+  field categories and structural tags, confidence bands, duplicate analysis,
+  every source, UTC source-indexing time series, and processing errors.
+- Added consistent read-snapshot computation, nullable averages for empty
+  sources, explicit `unmapped` category-bit retention, and defensive handling
+  of orphaned classifications.
+- Added schema v5 and `005_report_statistics.sql`. `report --persist` stores
+  canonical JSON in `report_statistics` independently of the display format;
+  existing vaults upgrade automatically and legacy migration tests cover the
+  operational path.
+- Added output-path protection for the live database, key, and WAL/SHM
+  sidecars. No raw record values are read or decrypted by the report.
+- Updated `README.md`, `COMMAND_REFERENCE.md`, `POWERSHELL_REFERENCE.md`, and
+  added `CHANGELOG.md`. Package version is 2.0.0; no runtime dependencies were
+  added.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Baseline before v2 changes | **49 passed**: 35 unit + 2 migration + 12 regression; 0 failed |
+| Full v2 suite | **54 passed**: 38 unit + 2 migration + 12 regression + 2 report; 0 failed |
+| Controlled report fixture | Exact counts for 5 records, 2 sources, duplicates, invalid/partial/ambiguous flags, errors, two UTC days, empty source, CSV/JSON/Markdown/text, and persistence all passed |
+| Empty vault | Passed without division-by-zero or null failures |
+| Legacy vault upgrade | v1/v2 fixtures converge to schema v5 with zero FK violations; `report --persist` succeeds |
+| Output safety | Direct `report --output <vault.db>` is refused and `PRAGMA integrity_check` remains `ok` |
+| Release build | `cargo build --offline --release` passed; `datavault --version` prints `datavault 2.0.0` |
+| Help/docs | Both root-help blocks and the report-help block match the release binary verbatim; Markdown fences are balanced |
+| Output parsers | Release JSON parsed successfully; CSV parsed as `section,key,metric,value` with 104 metric rows on the smoke vault |
+
+The final report-suite rerun after adding the overwrite assertion also passed
+**2/2**. Windows release/runtime validation remains unverified in this Linux
+sandbox, as documented in the existing limitations.
+
+### Measured A/B and new-command benchmark
+
+Archived pre-v2 `HEAD` (`datavault 1.0.0`, schema v4) and the v2 release binary
+were run against the same generated 4 MiB corpus: **47,900 records, 4,194,346
+input bytes, one indexed source**. Commands used `-j 2`; timings are wall
+clock seconds from Python `perf_counter`, with output captured to files.
+
+| Measurement | Pre-v2 1.0.0 | v2 2.0.0 | Observed delta |
+|---|---:|---:|---:|
+| Fresh scan | 3.204730 s | 3.134390 s | -0.070340 s (-2.20%) |
+| Unchanged rescan | 0.129844 s | 0.102469 s | -0.027375 s (-21.09%) |
+| Existing `stats --storage-breakdown` | 1.409687 s | 1.393227 s | -0.016460 s (-1.17%) |
+
+Both databases contained exactly 47,900 records. The new report had no 1.0.0
+counterpart. Five v2 `report --format json` runs took **0.327867, 0.357204,
+0.339915, 0.326769, and 0.384710 seconds**; median **0.339915 s**, minimum
+0.326769 s, maximum 0.384710 s. The JSON parsed successfully and reported the
+same 47,900 records.
+
+These are single-run A/B observations on the 2-vCPU sandbox, not a claim of a
+universal speedup or a controlled optimization study. The report median is
+based on five runs; no baseline report timing exists because the command is
+new in v2.
+

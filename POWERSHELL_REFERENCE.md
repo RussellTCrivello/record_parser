@@ -41,7 +41,7 @@ command list) and [COMMAND_REFERENCE.md](COMMAND_REFERENCE.md) (verbatim
 |---|---|---|
 | `--vault <PATH>` | `<home>\.datavault` (or `$env:DATAVAULT_HOME`) | Global: vault directory, accepted by **every** command. Created on first use by `scan`/`import`/`resume`; read-only commands fail with `error: … vault does not exist` (exit 1) if it is missing. |
 | `--help`, `-h` | — | Global: print help for the given command and exit 0. At top level prints the command list shown in `datavault help`. |
-| `--version`, `-V` | — | Print `datavault 1.0.0` and exit 0. |
+| `--version`, `-V` | — | Print `datavault 2.0.0` and exit 0. |
 
 ---
 
@@ -259,6 +259,35 @@ The text report always prints measured lines for input size, unique content,
 dedup savings, compressed payload, database size (index cost vs metadata),
 archive/export bytes, total managed storage, net savings with percentage,
 effective disk footprint, and file/record duplicate-group counts.
+
+---
+
+## `report` — Analytics and data-quality reporting
+
+### Complete command
+
+```powershell
+.\datavault.exe --vault "C:\Datavault\vault" report `
+    --format "markdown" `
+    --output "C:\Reports\datavault-report.md" `
+    --persist
+```
+
+### Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `--format <FORMAT>` | `text` | `text`, `json`, `markdown`, or `csv`. CSV uses the tidy `section,key,metric,value` representation documented in `COMMAND_REFERENCE.md`. |
+| `--output <PATH>` | stdout | Write the report to a file, creating parent directories; `-` means stdout. |
+| `--persist` | off | Store the canonical JSON snapshot in `report_statistics`, independently of the display format. |
+| `--vault <PATH>` | see *Global options* | Existing vault to analyse; creates nothing when missing. |
+| `--help`, `-h` | — | Print this command's help and exit 0. |
+
+The report includes summary and quality counts, composite classifications,
+overlapping field categories and structural tags, confidence bands, duplicate
+analysis, every source, UTC source-indexing time series, and processing errors
+by kind. All sections use one SQLite read snapshot. See `COMMAND_REFERENCE.md`
+for exact field definitions and examples.
 
 ---
 

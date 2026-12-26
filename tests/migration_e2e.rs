@@ -231,7 +231,7 @@ fn v1_shaped_db_upgrades_opens_and_preserves_data() {
     assert_eq!(rc, 0, "v1-shaped DB must open after upgrade: {out}");
 
     let conn = open_db(&vault);
-    assert_eq!(schema_version(&conn), "4");
+    assert_eq!(schema_version(&conn), "5");
     assert_schema_matches_fresh(&conn, &fresh_tables, &fresh_cols, &fresh_indexes);
     assert_eq!(fk_violations(&conn), 0, "no FK orphans after upgrade");
     // Data preserved; legacy structures converted.
@@ -262,6 +262,14 @@ fn v1_shaped_db_upgrades_opens_and_preserves_data() {
     // Candidate A operational proof: persist + scan work on upgraded DB.
     let (rc, out) = run(&vault, &["stats", "--persist"]);
     assert_eq!(rc, 0, "stats --persist must work post-upgrade: {out}");
+    let (rc, out) = run(&vault, &["report", "--format", "json", "--persist"]);
+    assert_eq!(rc, 0, "report --persist must work post-upgrade: {out}");
+    let conn = open_db(&vault);
+    let snapshots: i64 = conn
+        .query_row("SELECT COUNT(*) FROM report_statistics", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(snapshots, 1);
+    drop(conn);
     let corpus = tmp.path().join("appscan");
     fs::create_dir_all(&corpus).unwrap();
     fs::write(
@@ -279,7 +287,7 @@ fn v1_shaped_db_upgrades_opens_and_preserves_data() {
     let (rc, out) = run(&vault, &["stats"]);
     assert_eq!(rc, 0, "reopen must succeed: {out}");
     let conn = open_db(&vault);
-    assert_eq!(schema_version(&conn), "4");
+    assert_eq!(schema_version(&conn), "5");
     assert_eq!(fk_violations(&conn), 0);
 }
 
@@ -344,7 +352,7 @@ fn v2_orphan_class_ids_backfilled_and_persist_works() {
     assert_eq!(rc, 0, "v2-shaped DB must open: {out}");
 
     let conn = open_db(&vault);
-    assert_eq!(schema_version(&conn), "4");
+    assert_eq!(schema_version(&conn), "5");
     assert_eq!(
         fk_violations(&conn),
         0,
