@@ -1,15 +1,14 @@
-# Checkout policy for files the build embeds.
+# Checkout policy for data files.
 #
-# `include_str!` compiles these files into the binary at build time, so their
-# bytes must be identical on every machine: with `core.autocrlf=true` a text
-# checkout would turn LF into CRLF and change the compiled-in public suffix
-# list and parity fixture.  They are data, not source.
+# These are data, not source.  `include_str!` compiles the public suffix list,
+# the parity fixture and the migrations into the binary, so their bytes must be
+# identical on every machine; the import contract is compared byte for byte with
+# what a checkout generates, so its line endings must not depend on the
+# developer's `core.autocrlf`.
 data/public_suffix_list.dat   -text
 tests/fixtures/frappe_parity.tsv -text
+tests/fixtures/*.json         -text
 *.dat                         -text
 *.tsv                         -text
+*.json                        -text
 migrations/*.sql              -text
-# The browser engine is an oracle: the audit must evaluate identical bytes.
-vendor/oracle/*.html           -text
-# Derived browser build: same bytes everywhere, like the oracle.
-web/*.html                    -text

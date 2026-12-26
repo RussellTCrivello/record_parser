@@ -4,19 +4,33 @@
 
 ### Added (verified compatibility with the consuming app)
 
-- **The last mile to the Frappe "Datavault" app now exists.** `organize` writes a
-  SQLite artifact, but that app runs on MariaDB or PostgreSQL, refuses SQLite at
-  installation, and takes bulk data only through Data Import (CSV/XLS/XLSX) — so
-  the artifact could not reach it at all. `tools/organize_to_import.py` projects
-  `frappe_import` into a Data-Import-ready CSV and/or XLSX: the nine label
-  headers the importer maps, Frappe's CSV formula conventions (including the
-  apostrophe doubling that `read_csv_rows` reverses), a UTF-8 BOM with CRLF, and
-  literal-string XLSX cells with carriage returns written as `&#13;`. It refuses
-  to write a file that would have to alter a value — including an XLSX whose cell
-  holds a control character XML cannot carry, where the app's own writer deletes
-  the character; CSV keeps every byte there — and reports the rows the target
-  database refuses as duplicates (MariaDB folds case, accents and trailing
-  spaces; PostgreSQL does not).
+- **The app now reads this artifact directly, and that path is verified.**
+  Upstream 2.1.0 (`26d2aee`) added `datavault/db_import.py`: it opens the file
+  read-only, pages `SELECT <15 columns> FROM frappe_import WHERE row_id > ?
+  ORDER BY row_id`, and hands every row to the app's own import provider with one
+  commit per batch. `tools/verify_frappe_compat.py` grew an `import` section (24
+  checks) that reproduces that reader against a real artifact: table name, our
+  columns equal its `ARTIFACT_COLUMNS` in order, `row_id` declared INTEGER,
+  `integrity_check`, no journal/WAL sidecar, the reader's exact query and its
+  plan (`SEARCH … USING INTEGER PRIMARY KEY (rowid>?)`, no sort), the cost of its
+  `COUNT/MIN/MAX` summary, dense row ids for `start_after`, our mirror of
+  `row_to_import` against the app's on every sampled row, a `chmod 0444` copy, and
+  throughput. On a 200,074-row artifact: **360 checks, 0 failed**, reading at
+  **466,459 rows/s (2.14 µs per row)**, so a million rows cost ~2 s of reading
+  against hours of provider work. `batch_size` (their default 500, cap 5000),
+  `background` and `start_after` are the knobs worth setting; both the README and
+  `COMMAND_REFERENCE.md` now show the `bench … execute
+  datavault.db_import.import_database` call.
+- **The CSV/XLSX projection is now the fallback, not the way in.**
+  `tools/organize_to_import.py` still writes it, for sites older than 2.1.0: the
+  nine label headers the importer maps, Frappe's CSV formula conventions
+  (including the apostrophe doubling that `read_csv_rows` reverses), a UTF-8 BOM
+  with CRLF, and literal-string XLSX cells with carriage returns written as
+  `&#13;`. It refuses to write a file that would have to alter a value —
+  including an XLSX whose cell holds a control character XML cannot carry, where
+  the app's own writer deletes the character; CSV keeps every byte there — and
+  reports the rows the target database refuses as duplicates (MariaDB folds case,
+  accents and trailing spaces; PostgreSQL does not).
 - **`tools/verify_frappe_compat.py` decides compatibility with the app's own
   code.** It executes the checkout's `datavault_config.py`, `import_utils.py` and
   `export_utils.py` and runs `canonical_header`/`analyze_import_row`/`read_csv_rows`
@@ -24,13 +38,24 @@
   (labels, 21 header spellings, 56 types in `type`-Select order, the 140-character
   limit, value DocTypes, escaping, illegal-XML-character pattern); detects drift
   by regenerating the parity fixtures; and carries 15 negative controls so a green
-  run means something. Measured against upstream `c8a7c0c1` (app 2.0.0):
-  **355 checks, 0 failed**, including 74 sample rows covering every combination
-  type.
+  run means something. Measured against upstream `26d2aee` (app 2.1.0):
+  **359–379 checks, 0 failed** depending on the sections and the artifact (a
+  74-row sample, a 50,000-row artifact, or a 200,074-row corpus), including every
+  combination type and 24 checks of the new database reader. Two findings came out of it, both now asserted: a column the
+  reader selects but the artifact lacks arrives as its *own name* (SQLite still
+  resolves an unresolvable double-quoted identifier as a string literal), so
+  `REQUIRED_COLUMNS` alone would not have caught a missing provenance column; and
+  the reader's `SELECT` lists all 15 columns, so the three provenance columns are
+  mandatory in practice whatever the contract calls optional.
 - **`tests/fixtures/frappe_import_contract.json`** pins the import surface that
   the value-rules fixture cannot express (labels, header aliases, ignored Frappe
   internals, CSV/XLSX conventions, DocType limits, the upstream commit).
-  `tools/frappe_parity.py --contract-out` regenerates it from a checkout.
+  `tools/frappe_parity.py --contract-out` regenerates it from a checkout; since
+  2.1.0 it also captures the `db_import` literals (table, the 15 artifact
+  columns, the 12 required ones, the three provenance ones, the entry-id column
+  and fieldname, the tuning constants, the three import-type labels) by executing
+  the checkout's `db_import_contract.py`, so a change upstream breaks the drift
+  check instead of the import.
 - **Battery stage 17** runs the contract and the artifact → CSV/XLSX → read-back
   projection offline, and the app's own analyzer when `DATAVAULT_UPSTREAM` points
   at a checkout.
@@ -81,30 +106,45 @@
   was deliberately not done (category join table, FTS5, materialised duplicate
   groups, a read-only open flag) and why, plus how to measure.
 
-### Added (browser build)
+### Removed (the browser page)
 
-- `web/CredExtract_Pro_2.1.0.html` — the browser engine repaired to full
-  contract parity: **33/33 audit cases, 0 invariant violations** (baseline:
-  14/33, 28 violations). It is derived, never hand-edited:
-  `tools/patch_oracle.py` applies one asserted patch per defect, so a change to
-  the vendored baseline fails the generator instead of producing a
-  half-patched build.
-- The nine fixes, each pinned by a case: a space after a URL is a delimiter
-  (D1), a comma after a URL is a delimiter (D2), two identifiers are reported as
-  `NEEDS_REVIEW` instead of being folded into the password and marked `VALID`
-  (D3), an IPv4 address is no longer eaten as line-number noise (D4), compact
-  `URL:EML:PASS` is read as labelled (D5), a malformed or userinfo URL prefix
-  keeps its text and no longer takes the line with it (D6), port-less and
-  no-URL readings became fallbacks instead of rivals (D7), a weaker reading of
-  the same credential is no longer a conflict (D9), and `query`/`fragment` drop
-  the `?`/`#` like the artifact does (D10).
-- The verification battery now audits **both** builds and prints them side by
-  side (`baseline 2.0.0 33 cases: 14 passed … build 2.1.0 33 cases: 33 passed`),
-  as information only, so the Rust pass/fail count stays unambiguous.
-  `REVISION = 6`.
-- The audit's host test learned that an unparseable URL keeps its original and
-  has no hostname by design — silence about it is the defect, not the missing
-  hostname.
+- **The browser engine is out of the repository**: `web/`, `vendor/oracle/`,
+  `tools/patch_oracle.py`, `tools/audit_js_engine.mjs`,
+  `tests/fixtures/js_engine_cases.json` and `docs/JS_ENGINE_AUDIT.md`. It was
+  never part of the deliverable — a 700 KB HTML page vendored as a differential
+  oracle, rebuildable only with Node and a patch script — and it is replaced by
+  nothing, because the properties it checked are asserted where the code is.
+- What it contributed stays: noise harmonisation by candidate readings,
+  `validation_notes`, `domain_unresolved=<reason>`, the six primary structures and
+  their `: | ; tab ,` forms all live in `src/recognize.rs` and their behaviour is
+  covered by the battery and the Rust tests. The app's rules remain pinned by
+  `tests/fixtures/frappe_parity.tsv`, which is a fixture, not a second engine.
+- `tools/verify_extract.py` drops the oracle stage (`REVISION = 9`),
+  `.gitattributes` drops the rules that pinned the vendored HTML as binary (the
+  `-text` policy for the files the build embeds is unchanged), and the README's
+  browser-audit section is gone. `docs/FRAPPE_COMPATIBILITY.md` §12 records why.
+
+### Changed
+
+- **The artifact is 19.5% smaller with the same scan plan.** Measured on a
+  200,074-row corpus (the shape the app reads): 4 KiB pages plus
+  `idx_frappe_import_source` gave 46.06 MB, 4 KiB without the index 37.35 MB,
+  16 KiB with it 45.76 MB, and 16 KiB without it **37.09 MB** — the index alone
+  costs 18.7%, 16 KiB pages add another 0.7% and pack 20 rows per page instead of
+  13. The reader never queries provenance and its `SELECT … WHERE row_id > ?
+  ORDER BY row_id` is a rowid range scan either way (491,797 vs 481,320 rows/s,
+  within noise), and only its `COUNT(*)` summary notices the index (2.1 ms →
+  6.0 ms, against an import that takes hours). So `src/organize.rs` now sets
+  `PRAGMA page_size=16384` before the first table and creates no index; the
+  `finish()` docs and the unit test state both, and a reader who wants the index
+  back has the numbers above to weigh it.
+- **Pinned to upstream 2.1.0.** `tests/fixtures/frappe_import_contract.json` was
+  regenerated against `26d2aee`: the value rules and 56 types are byte-identical
+  to 2.0.0's (the drift check proves it), and the fixture now also carries the
+  `db_import` block. `docs/FRAPPE_COMPATIBILITY.md` is rewritten around the direct
+  reader: what the artifact is for, the measured import speed and the knobs,
+  the spreadsheet as fallback, and the browser page as removed rather than
+  audited.
 
 ### Fixed
 
@@ -238,7 +278,7 @@
 
 - New `datavault organize` command: prepares indexed records as a SQLite
   database for the Frappe `Datavault` app's import (`frappe_import`,
-  `import_skipped`, `organize_summary`, index `idx_frappe_import_source`).
+  `import_skipped`, `organize_summary`; no secondary index, 16 KiB pages).
   - Values map to Frappe's eight fields; the `type` column is one of the 56
     combination names from the Frappe app's `TYPE_FIELDS` (verified name by
     name and in order), left empty when the populated fields do not match so

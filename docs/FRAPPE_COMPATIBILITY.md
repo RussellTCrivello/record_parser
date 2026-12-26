@@ -8,11 +8,12 @@ Verified against a specific checkout of
 
 | | |
 |---|---|
-| Commit | `c8a7c0c1abc2c74fb22bc08ab4d1120a13efca09` (2026-12-22) |
-| App version (`CHANGELOG.md`) | `2.0.0` |
+| Commit | `26d2aeef165df034a989a3c2337c2dbe4927d14e` (2026-12-26, branch `arena/36ae063e-datavault`) |
+| App version (`CHANGELOG.md`) | `2.1.0` |
 | Supported databases | MariaDB 11.8 / 11.4 / 10.11 · PostgreSQL 18 / 16 / 14 |
-| Supported databases: SQLite | **refused at installation** |
+| Supported databases: SQLite | **refused at installation** — but read as an import file |
 | DocTypes | `Datavault Entry` plus eight value DocTypes |
+| Bulk entry paths | `datavault/db_import.py` (this artifact) and Data Import (CSV/XLS/XLSX) |
 
 Everything below is either quoted from that checkout or produced by running its
 own Python modules. Nothing is inferred from documentation alone, and nothing is
@@ -22,88 +23,100 @@ asserted about a Rust behaviour that has not been measured.
 
 ## 1. The verdict, in one paragraph
 
-The app **cannot open a SQLite file** — not our vault, not our artifact — and it
-never will: `datavault/database.py` refuses SQLite during installation and
-`docs/DATABASES.md` states it plainly ("Other databases, such as SQLite, are
-refused during installation"). A Frappe site's database is MariaDB or
-PostgreSQL, created once by `bench new-site`, and its tables are created by the
-app itself. So "database compatibility" cannot mean *the same file*. It means
-that the values we hold can be carried into that database **through the app's
-only bulk-entry path, Data Import (CSV/XLS/XLSX)**, and that the app will store
-them **unchanged**. That is what is verified here: the eight value fields, the
-56 combination types, the value rules, the header contract, the CSV/XLSX
-conventions, and the two documented cases where the *database* — not the export
-— refuses a row.
+The app cannot open SQLite as *its database* — `datavault/database.py` refuses
+SQLite sites at installation, and a site's tables are created by the app on
+MariaDB or PostgreSQL. What it **can** do, since 2.1.0, is **read this project's
+SQLite artifact directly** and load it through `datavault/db_import.py`: one
+read-only connection, rows read in `row_id` order, batches committed once each,
+every row handed to the same import provider the spreadsheet path uses. That is
+the fast path, and it is what the artifact is for; the CSV/XLSX projection this
+document used to describe is now the **fallback** for sites older than 2.1.0.
 
-**Result:** the artifact → CSV/XLSX → import chain is accepted row for row and
-cell for cell, with zero rule drift against the pinned upstream commit. Two
-gaps were found and closed: our documentation claimed the app "imports the SQLite
-file directly" (false, and now corrected), and no tool existed to get an artifact
-into the app at all (`tools/organize_to_import.py` now does, and
-`tools/verify_frappe_compat.py` proves it).
+So "compatible" means: the artifact's table, columns, order, value rules and
+per-row projection are the ones that reader expects, and its per-row output is
+accepted by the provider. **Verified against the pinned commit: 359–379 checks
+depending on the sections run, 0 failed**, including 24 checks that reproduce the
+reader itself — its column order, its integer `row_id`, its paged `row_id` scan,
+its `row_to_import` projection (our mirror of it matches the app's on every
+sampled row), its read-only open, and a 200,074-row throughput run at
+**466,459 rows/s**.
 
----
+What this pass also did: removed the browser page the earlier rounds carried
+(§12), and changed the artifact's layout — 16 KiB pages, no secondary index —
+for a measured **19.5% smaller file** with the same scan plan.
 
-## 2. Why a direct database hand-off is impossible
+## 2. Why the artifact, and not a SQL dump
 
-Three independent reasons, each visible in the upstream source:
+Writing rows straight into MariaDB/PostgreSQL is not an option, for reasons that
+are all in the upstream source:
 
-1. **The engine is refused.** `datavault/database.py` raises during installation
-   for anything other than MariaDB/PostgreSQL. Changing `db_type` afterwards does
-   not move data (`docs/DATABASES.md`: "Changing `db_type` … does not move any
-   data").
-2. **Password document names are random.** `value_document.py`:
-   `self.name = frappe.generate_hash(length=32)` for the `Password Datavault`
-   DocType. An `Entry` stores the password as a `Link` to that opaque name. A SQL
-   dump would have to invent names the app never generates, and the app refuses
-   to infer a password document from raw text on purpose.
-3. **The app's own migration advice is spreadsheet-based.** `docs/DATABASES.md`
-   tells users moving between MariaDB and PostgreSQL to export Excel from one
-   site and import it into the other, and lists what such a move does not carry
-   (entry IDs, owners, comments, versions, unused values, deleted documents).
+1. **The engine is refused at install.** `datavault/database.py` raises for
+   anything other than MariaDB/PostgreSQL; changing `db_type` afterwards does not
+   move data (`docs/DATABASES.md`: "Changing `db_type` … does not move any data").
+2. **Password document names are random.** `value_document.py` sets
+   `self.name = frappe.generate_hash(length=32)` for `Password Datavault`, and an
+   `Entry` links to that opaque name. A SQL dump would have to invent names the
+   app never generates, and the app deliberately refuses to infer a password
+   document from raw text.
+3. **The provider is the validator.** Every accepted row goes through
+   `DatavaultEntryImportProvider.import_row`, which enforces the type rules, value
+   reuse, permissions and password handling. A dump that bypassed it would bypass
+   all of that.
 
-Therefore the interface is Data Import, and the artifact is **staging** — useful
-because it is auditable, greppable, and never touches the vault, but staging
-nonetheless.
+Hence a file the app reads through its own code. The artifact is **staging**:
+auditable, greppable, never touching the vault, and read-only to the app.
 
 ---
 
 ## 3. The chain, end to end
 
 ```
-vault (SQLite, ours)          artifact (SQLite, ours)        app (MariaDB/PostgreSQL)
-record_index + field_data ──► frappe_import ──► CSV / XLSX ──► Data Import ──► Datavault Entry
-   datavault organize          (8 values + type)   organize_to_import.py        + 8 value DocTypes
+vault (SQLite, ours)        artifact (SQLite, ours)              app (MariaDB/PostgreSQL)
+record_index + field_data ─► frappe_import ──────────────► db_import.import_database ─► Datavault Entry
+   datavault organize        (8 values + type + provenance)   or, on a site older than 2.1.0:
+                                                              organize_to_import.py ─► Data Import
 ```
 
 | Step | Command | What is verified |
 |---|---|---|
 | recognize | `datavault scan` / `extract` | value classes, per-value rules (Rust unit tests replay the app's own rules) |
-| stage | `datavault organize --output import.sqlite` | one row per credential, eight values, a derived type, skips counted |
-| project | `python tools/organize_to_import.py --artifact import.sqlite --csv import.csv --xlsx import.xlsx` | nine label headers, Frappe CSV escaping, literal-string XLSX cells |
-| import | Desk → Datavault Entry → Import Excel → *Insert New Records* | the app's own analyzer decides |
-| audit | `python tools/verify_frappe_compat.py --upstream ../Datavault --artifact … --csv … --xlsx …` | everything below |
+| stage | `datavault organize --output import.sqlite` | one row per credential, eight values, a derived type, provenance, skips counted |
+| import | `bench --site <site> execute datavault.db_import.import_database --kwargs "{'source_path': '…/import.sqlite', 'import_type': 'insert', 'batch_size': 5000}"` | the app's own reader and provider decide |
+| fallback | `python tools/organize_to_import.py --artifact import.sqlite --csv import.csv --xlsx import.xlsx` | nine label headers, Frappe CSV escaping, literal-string XLSX cells — for sites older than 2.1.0 |
+| audit | `python tools/verify_frappe_compat.py --upstream ../Datavault --artifact …` | everything below |
 
 Windows PowerShell, from the repository root:
 
 ```powershell
 $UPSTREAM = "..\Datavault"      # a checkout of josuecano22222-rgb/Datavault
 $ART      = ".\import.sqlite"
-$CSV      = ".\import.csv"
-$XLSX     = ".\import.xlsx"
 
 cargo build --release
 $DV = ".\target\release\datavault.exe"
 
 & $DV --vault .\vault organize --output $ART
-python .\tools\organize_to_import.py --artifact $ART --csv $CSV --xlsx $XLSX --db mariadb
-python .\tools\verify_frappe_compat.py --upstream $UPSTREAM --artifact $ART --csv $CSV --xlsx $XLSX
+python .\tools\verify_frappe_compat.py --upstream $UPSTREAM --artifact $ART
 ```
 
-The last command prints one line per check and ends in
-`355 checks, 0 failed` / `FRAPPE COMPATIBLE` (measured counts below). Upload
-either file through **Datavault Entry → Import Excel** (or Data Import with
-*Insert New Records*), then delete the file: it holds plaintext passwords.
+The verifier prints one line per check and ends in `3xx checks, 0 failed` /
+`FRAPPE COMPATIBLE`. Then load it on the site — copy the artifact to the server
+first, because `db_import` reads it from the server's filesystem:
+
+```bash
+bench --site <site> execute datavault.db_import.import_database \
+  --kwargs "{'source_path': '/srv/datavault/import.sqlite', 'import_type': 'insert', 'batch_size': 5000, 'background': True}"
+```
+
+Older sites (before 2.1.0) have no `db_import`; for those the spreadsheet
+fallback still works:
+
+```powershell
+python .\tools\organize_to_import.py --artifact $ART --csv .\import.csv --xlsx .\import.xlsx --db mariadb
+python .\tools\verify_frappe_compat.py --upstream $UPSTREAM --artifact $ART --csv .\import.csv --xlsx .\import.xlsx
+```
+
+Delete the artifact (or the spreadsheet) from the server when the import is
+done: it holds plaintext passwords.
 
 ---
 
@@ -200,9 +213,11 @@ all) it is skipped with a counted reason — which is also what the app would do
 
 ---
 
-## 6. The CSV and XLSX conventions, exactly
+## 6. The CSV and XLSX conventions (fallback path)
 
-The app's own writer (`export_utils.py`) and reader (`import_utils.read_csv_rows`)
+Sites older than 2.1.0 take data through Data Import only, so
+`tools/organize_to_import.py` still projects the artifact into a spreadsheet. The
+app's own writer (`export_utils.py`) and reader (`import_utils.read_csv_rows`)
 define what a cell may contain:
 
 | Rule | Upstream | Our converter |
@@ -264,35 +279,125 @@ and accented letters are folded in search results.
 
 ---
 
-## 8. What was verified, with what result
+## 8. Import speed, measured
 
-All of it re-run for this document. `python3 tools/verify_frappe_compat.py
---upstream <checkout> --artifact … --csv … --xlsx …`:
+The file is not the bottleneck, and the measurements say by how much. A 200,074-row
+artifact (37.1 MB, the layout below) read through the app's own query —
+`SELECT <15 columns> FROM frappe_import WHERE row_id > ? ORDER BY row_id`, paged
+500 at a time, `mode=ro`, `PRAGMA query_only=ON`:
+
+| Measurement | Result |
+|---|---|
+| Plan | `SEARCH frappe_import USING INTEGER PRIMARY KEY (rowid>?)` — a rowid range scan, no sort, no temp b-tree |
+| Read throughput | **466,459 rows/s** (87 MB/s, 2.14 µs per row), median of three passes |
+| Full scan of 200,074 rows | 0.42 s |
+| `COUNT(*)` + `MIN`/`MAX` (the reader's summary) | 23 ms |
+| Same file, `chmod 0444`, read-only open | identical row count |
+| `PRAGMA integrity_check` | `ok`; no `-wal`, `-shm` or `-journal` sidecar |
+| Projected import time for 1,000,000 rows | ~2.1 s of reading, against hours of provider work |
+
+So what an operator should actually tune is on the app's side, not ours:
+
+| Knob | Default | Use |
+|---|---|---|
+| `batch_size` | 500 | **5000** (their cap): one commit per 5,000 rows instead of per 500 — the commit, not the read, is what dominates a bulk load |
+| `background` | `False` | `True` puts the load on the long queue so a dropped SSH session cannot interrupt it |
+| `start_after` | 0 | resume at the `last_row_id` a previous run reported; row ids are dense, so nothing is skipped or repeated |
+| `rows_per_second` | 0 (no ceiling) | only when the site must stay responsive; pacing commits at every checkpoint, which is slower |
+| `import_type` | `insert` | `upsert` re-runs the same artifact without creating duplicates |
+
+What this project controls, and what it changed this round — the artifact's
+layout, measured on that same 200,074-row corpus:
+
+| Layout | Size | Read | `COUNT(*)` |
+|---|---|---|---|
+| 4 KiB pages + provenance index | 46.06 MB | 491,797 rows/s | 2.1 ms |
+| 4 KiB pages, no index | 37.35 MB | — | — |
+| 16 KiB pages + provenance index | 45.76 MB | — | — |
+| **16 KiB pages, no index (now)** | **37.09 MB** | 481,320 rows/s | 6.0 ms |
+
+Dropping `idx_frappe_import_source` is the whole win (−18.7%: the reader never
+queries provenance, and `COUNT(*)` scans the table in 6 ms instead of the index in
+2 ms, which is noise against an import); 16 KiB pages add −0.7% and pack 20 rows
+per page instead of 13. Read speed and plan are unchanged.
+
+Three things the artifact does deliberately, because they remove per-row work in
+the app:
+
+* `type` is filled whenever the populated fields form one of the 56 combinations,
+  so the provider skips its 56-type inference loop for that row. `type` is left
+  empty only when no combination fits, which is when inference is needed anyway.
+* `entry_id` and `naming_series` stay empty on an insert load, so the provider does
+  no update-target lookup and applies the DocType's `DER-.####` default.
+* Empty cells stay empty, at one value per row (fields are exploded upstream), so
+  no row carries a joined list that the provider would have to reject.
+
+Provenance is keyed by default, which matters because the artifact leaves the
+machine: a scan stores `hmac:<hex>` path identifiers unless it was run with
+`--keep-source-paths`, so `source_path` names no real directory on the server and
+still identifies the same record across runs. `source_record_id` and
+`source_line` are the vault's own and are what a failure report is actually read
+for.
+
+Not done, on purpose: sorting rows by value or domain to improve the app's value
+lookups would cost a sort pass over the whole artifact in exchange for page-cache
+locality that their unique-index lookups do not need; and shortening `source_path`
+(e.g. truncating the `hmac:` token) would save ~30% of the file while making a
+failed-row report useless — provenance is why a failure names a line.
+
+## 9. What was verified, with what result
+
+All of it re-run for this document against the pinned checkout. Two runs are
+quoted, because they answer different questions: the 74-row sample (every
+combination type and every value rule, cheap enough for the battery) and a
+200,074-row corpus (`--make-sample … --rows 200000`) for the import path.
+
+`python3 tools/verify_frappe_compat.py --upstream <checkout> --artifact … --csv … --xlsx …`:
 
 | Section | Checks | Result | Covers |
 |---|---|---|---|
 | `contract` | 291 | pass | labels, 21 header spellings, 56 types (and their order in the `type` Select), 140-char limit, value DocTypes, formula/XML conventions, our converter's escaping, our artifact's column set, our organizer's constant |
-| `artifact` | 21 | pass | 74 rows analysed by the app's `analyze_import_row`: **0 refused**, types match, values identical after the app's own normalisation, no joined cells, no over-long cells |
+| `artifact` | 21 / 31 | pass | every row analysed by the app's `analyze_import_row`: **0 refused**, types match, values identical after the app's own normalisation, no joined cells, no over-long cells |
+| `import` | 24 | pass | the whole-database reader: table name, our columns equal its `ARTIFACT_COLUMNS` in order, `row_id` declared INTEGER, `integrity_check` ok, no journal/WAL sidecar, its exact paged query runs, the plan is a rowid range scan with no sort, `COUNT/MIN/MAX` cost, dense row ids, our mirror of `row_to_import` equals the app's on every sampled row, every projected row imports cleanly, a `chmod 0444` copy reads identically, throughput, and the batch-size knob |
 | `csv` | 14 | pass | 74 rows through `read_csv_rows` + the analyzer: 0 errors, 0 unsupported columns, every cell arrives unchanged |
 | `xlsx` | 5 | pass | 74 rows, 9 columns, 0 formula cells, every cell arrives unchanged |
 | `selftest` | 18 | pass | 9 row-level and 3 header-level **negative controls** (a 141-character password, a NUL, a bad IP, an irrelevant field, a wrong type, a missing identifier, unknown-only, an invalid type name, a missing password, an unmapped column, a duplicate header, conflicting IDs), plus 4 checks that the rules matter: unprotected `'=1+1` really does change, protecting it restores it, a control character is legal in CSV, and the same value is refused for XLSX |
-| `drift` | 4 | pass | the committed fixtures equal what this checkout generates; the checkout is the pinned commit |
+| `drift` | 4 | pass | the committed fixtures equal what this checkout generates; the checkout is the pinned commit; the value-rules fixture is byte-identical to 2.0.0's |
 | `collation` | 2 | pass | MariaDB 3 rows in 3 groups, PostgreSQL 0 (the documented difference) |
-| **total** | **355** | **0 failed** | |
+| **total** | **359 / 360 / 379** | **0 failed** | 359 on the 74-row sample with every section, 360 on the 200,074-row artifact alone, 379 on a 50,000-row artifact with the CSV and XLSX sections too |
 
-Without a checkout the same script runs the 291 contract checks plus a
-`projection` section (10 checks) that converts the artifact to CSV and XLSX and
-reads both back with the standard library: artifact → file → cells is an
-identity. That is what the battery runs by default.
+Without a checkout the same script runs the 291 contract checks plus the 23
+`import` checks against the committed contract fixture, and a `projection` section
+(10 checks) that converts the artifact to CSV and XLSX and reads both back with
+the standard library: artifact → file → cells is an identity. That is what the
+battery runs by default.
 
-The sample artifact used above is generated by
-`verify_frappe_compat.py --make-sample` from the contract fixture itself: **56
-rows, one per combination type, plus 18 rows for the value rules** (formula
-password, apostrophe-then-trigger, padded password, emoji, tab/newline/CR/quotes,
-a 140-character password, a numeric phone, an uppercase domain, IPv4, a
-placeholder `[REDACTED]` pair, an unknown-beside-identity row, an empty type) and
-six rows that differ only by case or accent, for the collation report.
+The sample artifact is generated by `verify_frappe_compat.py --make-sample` from
+the contract fixture itself: **56 rows, one per combination type, plus 18 rows for
+the value rules** (formula password, apostrophe-then-trigger, padded password,
+emoji, tab/newline/CR/quotes, a 140-character password, a numeric phone, an
+uppercase domain, IPv4, a placeholder `[REDACTED]` pair, an unknown-beside-identity
+row, an empty type) and six rows that differ only by case or accent, for the
+collation report. `--rows N` pads it for throughput runs.
 
+### 9.1 What is *not* proven here, and how to prove it
+
+* **The Rust that writes the artifact.** There is no Rust toolchain in the
+  environment that produced this audit, so `src/organize.rs` is covered by its own
+  unit tests (`cargo test`) and by the value-rules fixture — but the artifact rows
+  above were generated by the fixture generator, not by a compiled binary. Run
+  `cargo test` and then the PowerShell sequence in §3 on your machine; the
+  `--artifact` section then analyses your rows.
+* **A real Frappe site.** No bench site was created here. The reader and the
+  provider are the app's own code (`db_import.py` → `import_provider.import_row`
+  → `import_utils.analyze_import_row`), so row-level acceptance and the artifact
+  contract are settled, but site permissions, the queue, and the `bench migrate`
+  state of a particular site are outside this audit.
+* **MariaDB/PostgreSQL themselves.** The collation analysis is a documented
+  approximation of their comparison rules (case + accents + trailing spaces), not
+  a database round trip.
+* **Their import throughput.** Only the artifact's share of it was measured here
+  (§8); the per-row provider cost is theirs and depends on the site.
 ### 8.1 What is *not* proven here, and how to prove it
 
 * **The Rust that writes the artifact.** There is no Rust toolchain in the
@@ -312,7 +417,7 @@ six rows that differ only by case or accent, for the collation report.
 
 ---
 
-## 9. Keeping it true
+## 10. Keeping it true
 
 ```powershell
 # refresh the pinned fixtures after the app changes
@@ -336,15 +441,42 @@ rules changed and our organizer must be re-checked before any import.
 
 ---
 
-## 10. Deliberate non-goals
+## 11. Deliberate non-goals
 
-* **Writing MariaDB/PostgreSQL SQL.** Impossible for passwords (§2) and
-  unsupported by the app; Data Import is the supported path.
+* **Writing MariaDB/PostgreSQL SQL.** Impossible for passwords (§2) and pointless:
+  the app already reads our artifact through its own validating path (§3).
 * **Reading the app's database back.** Out of scope for a local CLI, and it would
   require a driver this project does not ship.
 * **Folding values to satisfy MariaDB's collation.** That would silently drop or
   alter credentials; it is reported (§7) instead.
-* **`organize --format csv` inside the Rust binary.** The projection lives in
-  `tools/organize_to_import.py` because it can be verified against the app's own
-  reader on any machine with Python, and the artifact stays the single source
-  that Rust writes.
+* **`organize --format csv` inside the Rust binary.** The artifact is the primary
+  output and the spreadsheet is a fallback for older sites, so the projection
+  stays in `tools/organize_to_import.py`, where it can be verified against the
+  app's own reader on any machine with Python.
+* **Pacing, batching, pausing or resuming from our side.** Those are the app's
+  knobs (§8) and they belong to the code that owns the transaction.
+* **Compressing or deduplicating provenance in the artifact.** It is what makes a
+  failed-row report name a line (§8).
+
+---
+
+## 12. The browser page is gone
+
+Earlier rounds carried a second implementation for differential testing: a
+vendored browser engine (`vendor/oracle/`), a patched build of it (`web/`), the
+patch and audit scripts, a 33-case fixture and an audit document. None of it is
+in this repository any more, and none of it was ever part of the product — the
+recogniser is Rust, and it is tested on its own.
+
+What survives is the part that was worth borrowing: the behaviour those rounds
+established (noise harmonisation by candidate readings, `validation_notes`,
+`domain_unresolved=<reason>`, the six primary structures and their delimiter
+forms) lives in `src/recognize.rs` and is covered by the battery and the Rust
+tests. Deleting the oracle removes an audit that could only ever run with Node
+installed and a 700 KB HTML file in the tree; the same property is now asserted
+where the code is.
+
+The fidelity fixtures stay, because they are the app's rules and not a second
+engine: `tests/fixtures/frappe_parity.tsv` (633 lines, regenerated from the
+pinned checkout, replayed by `frappe_value_rules_match_the_upstream_app`) and
+`tests/fixtures/frappe_import_contract.json`.

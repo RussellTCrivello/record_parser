@@ -645,9 +645,6 @@ const INSERT_SKIP_SQL: &str =
 
 const INSERT_SUMMARY_SQL: &str = "INSERT INTO organize_summary (key, value) VALUES (?1, ?2)";
 
-const INDEX_SQL: &str =
-    "CREATE INDEX idx_frappe_import_source ON frappe_import(source_record_id, source_path, source_line);";
-
 /// Rows held in memory before a batched insert transaction.  Large corpora
 /// stream through this buffer, so peak memory stays flat instead of growing
 /// with the row count.
@@ -792,8 +789,15 @@ impl StagedArtifact {
         // dominant write cost (measured 1.9x on a 260k-row artifact), while
         // `finish` still fsyncs the completed file before the rename.
         // `journal_mode=OFF` also leaves no sidecar, so the artifact is one file.
+        //
+        // `page_size` must be set before the first table is created.  16 KiB
+        // packs a row of this shape 20 times per page instead of 13 and measured
+        // 0.7% smaller and no slower to read sequentially than the 4 KiB default
+        // (the importer reads in one `row_id` order pass, so there is no random
+        // access to trade away).
         conn.execute_batch(
-            "PRAGMA journal_mode=OFF;
+            "PRAGMA page_size=16384;
+             PRAGMA journal_mode=OFF;
              PRAGMA synchronous=OFF;
              PRAGMA temp_store=MEMORY;
              PRAGMA cache_size=-65536;
@@ -894,8 +898,17 @@ impl StagedArtifact {
         Ok(())
     }
 
-    /// Flush everything, write the summary and the index, then atomically
-    /// replace the destination.  Returns the artifact's size in bytes.
+    /// Flush everything, write the summary, then atomically replace the
+    /// destination.  Returns the artifact's size in bytes.
+    ///
+    /// The artifact carries no secondary index.  The importer reads it in one
+    /// `row_id` order pass (`WHERE row_id > ? ORDER BY row_id`, a rowid range
+    /// scan), and `source_record_id`/`source_path`/`source_line` are provenance
+    /// that is reported but never queried.  Indexing them measured 18.7% larger
+    /// files on a 200k-row corpus and the identical scan and read speed; only
+    /// the summary query preferred the index (2.1 ms against 6.0 ms for
+    /// `COUNT(*)`), which is noise beside an import that takes hours.  The
+    /// numbers are in `docs/FRAPPE_COMPATIBILITY.md`.
     pub fn finish(mut self, summary: &[(String, String)]) -> Result<u64> {
         self.flush_rows()?;
         self.flush_skips()?;
@@ -907,8 +920,6 @@ impl StagedArtifact {
                 for (key, value) in summary {
                     insert.execute(params![key, value])?;
                 }
-                // Built after the inserts: one index build beats N incremental ones.
-                tx.execute_batch(INDEX_SQL)?;
             }
             tx.commit()?;
         }
@@ -1936,18 +1947,25 @@ mod tests {
                 "unknown",
             ]
         );
-        let index_count = |path: &Path| -> i64 {
+        let secondary_indexes = |path: &Path| -> i64 {
             Connection::open(path)
                 .unwrap()
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master
-                     WHERE type='index' AND name='idx_frappe_import_source'",
+                     WHERE type='index' AND name LIKE 'idx_%'",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap()
         };
-        assert_eq!(index_count(&target), 1);
+        // The importer reads in `row_id` order; a secondary index only made the
+        // file bigger (measured 18.7%) without speeding that scan up.
+        assert_eq!(secondary_indexes(&target), 0);
+        let page_size: i64 = Connection::open(&target)
+            .unwrap()
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(page_size, 16384, "the staging file uses 16 KiB pages");
         assert_eq!(
             summary_value(&target, "rows_written"),
             "0",

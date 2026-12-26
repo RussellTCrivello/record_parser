@@ -239,13 +239,16 @@ def _literal_assignments(path: Path) -> dict[str, object]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     found: dict[str, object] = {}
     for node in tree.body:
-        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+        if isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        else:
             continue
-        target = node.targets[0]
-        if not isinstance(target, ast.Name):
+        if not isinstance(target, ast.Name) or value is None:
             continue
         try:
-            found[target.id] = ast.literal_eval(node.value)
+            found[target.id] = ast.literal_eval(value)
         except (ValueError, SyntaxError):
             continue
     return found
@@ -341,6 +344,46 @@ def _max_value_chars(cfg) -> int:
     return low
 
 
+def _db_import_contract(config_dir: Path, import_utils) -> dict[str, object]:
+    """Capture the whole-database import path (`datavault/db_import*.py`).
+
+    `db_import_contract.py` is deliberately Frappe-free, so it is executed:
+    the table name, the columns the reader selects, the columns it requires and
+    the projection onto provider fieldnames all come from the app itself.
+    `db_import.py` imports Frappe, so its tuning constants are read from the
+    source instead of executed.
+    """
+
+    contract_path = config_dir / "db_import_contract.py"
+    if not contract_path.exists():
+        return {}
+    module = _import_edge(contract_path, "datavault")
+    literals = _literal_assignments(config_dir / "db_import.py")
+    tuning = {
+        key: value
+        for key, value in literals.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+    return {
+        "module": "datavault/db_import_contract.py",
+        "table": module.ARTIFACT_TABLE,
+        "columns": list(module.ARTIFACT_COLUMNS),
+        "value_columns": list(module.ARTIFACT_VALUE_COLUMNS),
+        "required_columns": list(module.REQUIRED_COLUMNS),
+        "provenance_columns": list(module.PROVENANCE_COLUMNS),
+        "entry_id_column": module.ENTRY_ID_COLUMN,
+        "entry_id_fieldname": module.ENTRY_ID_FIELDNAME,
+        "tuning": tuning,
+        # `_IMPORT_TYPES` maps aliases to these three labels; the labels
+        # themselves are literals, the mapping is not.
+        "import_type_labels": {
+            name: literals[name]
+            for name in ("INSERT", "UPDATE", "UPSERT")
+            if name in literals
+        },
+    }
+
+
 def build_contract(upstream: Path, repo: Path | None) -> dict[str, object]:
     """Assemble the import contract from the app's own code and DocType JSON."""
 
@@ -375,6 +418,7 @@ def build_contract(upstream: Path, repo: Path | None) -> dict[str, object]:
         csv_roundtrip.append([sample, "" if cell is None else cell])
 
     doctypes = _doctype_metadata(repo)
+    db_import = _db_import_contract(upstream.parent, import_utils)
 
     return {
         "generated_by": "tools/frappe_parity.py",
@@ -419,6 +463,7 @@ def build_contract(upstream: Path, repo: Path | None) -> dict[str, object]:
         "csv_roundtrip": csv_roundtrip,
         "doctypes": doctypes,
         "databases": ["mariadb", "postgres"],
+        "db_import": db_import,
     }
 
 

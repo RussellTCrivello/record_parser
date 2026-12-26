@@ -1,6 +1,10 @@
 # datavault
 
-`datavault` is a local, storage-first Rust command-line application for discovering text files, recognizing heterogeneous records, indexing compact metadata, deduplicating repeated content, and exporting organized CSV/XLSX files on demand.
+`datavault` is a local, storage-first Rust command-line application for
+discovering text files, recognizing heterogeneous records, indexing compact
+metadata, deduplicating repeated content, exporting organized CSV/XLSX files on
+demand, and building a SQLite file that the Frappe "Datavault" app imports
+directly.
 
 The executable is `datavault` on Linux and `datavault.exe` on Windows.
 
@@ -218,35 +222,52 @@ password_hash, password, metadata, unknown
 
 Only categories present in the result are included. Every category gets exactly one uniquely-named column: when a record contains several values of the same category (two URLs, three emails, ...), they are joined into that category's single cell with ` | ` (exact duplicates collapse to one) instead of spilling into `url_2`-style overflow columns. Sensitive values are exported exactly as stored unless `--redact` is given. Use `--columns` to select a subset; legacy overflow names such as `url_2` are folded back to their category, and `--columns fields` explicitly requests the combined field list.
 
-`export` is a reporting view of the vault, not an import file for the Frappe "Datavault" app: its cells join multi-value fields with ` | ` and it carries engine columns the app has no field for (an unmapped column is an import error there). Use `organize` plus `tools/organize_to_import.py` for that ([docs/FRAPPE_COMPATIBILITY.md](docs/FRAPPE_COMPATIBILITY.md)).
+`export` is a reporting view of the vault, not an import file for the Frappe "Datavault" app: its cells join multi-value fields with ` | ` and it carries engine columns the app has no field for (an unmapped column is an import error there). Use `organize` for that — the app reads its SQLite artifact directly ([docs/FRAPPE_COMPATIBILITY.md](docs/FRAPPE_COMPATIBILITY.md)).
 
 ## Frappe "Datavault" import
 
-`datavault organize --output <FILE>` turns indexed records into a new SQLite
-file; the vault itself is never modified. The file holds `frappe_import` (one
-row per credential, columns `row_id, source_record_id, source_path, source_line,
-entry_id, naming_series, type, url_name, domain_name, email_address, username,
-phone, password, ipv4_or_ipv6, unknown` and index `idx_frappe_import_source`),
-`import_skipped` (records that could not become a row, with a reason), and
-`organize_summary` (counts for auditing).
-
-That file is **staging**: the Frappe `Datavault` app runs on MariaDB or
-PostgreSQL, refuses SQLite at installation, and its only bulk-entry path is Data
-Import (CSV/XLS/XLSX). The last mile is a projection, and it is verified against
-the app's own code:
+`datavault organize --output <FILE>` turns indexed records into a SQLite file
+that the Frappe `Datavault` app reads **directly** (`datavault/db_import.py`,
+2.1.0+): one read-only connection, rows in `row_id` order, one commit per batch,
+every row validated by the app's own import provider. The vault itself is never
+modified. The file holds `frappe_import` (one row per credential; columns
+`row_id, source_record_id, source_path, source_line, entry_id, naming_series,
+type, url_name, domain_name, email_address, username, phone, password,
+ipv4_or_ipv6, unknown`), `import_skipped` (records that could not become a row,
+with a reason) and `organize_summary` (counts). It is built as 16 KiB pages with
+no secondary index — 19.5% smaller than the indexed layout, same scan plan — and
+written through a staging file, so a failed run never damages an existing output.
 
 ```powershell
-python .\tools\organize_to_import.py --artifact .\import.sqlite --csv .\import.csv --xlsx .\import.xlsx
-python .\tools\verify_frappe_compat.py --upstream ..\Datavault --artifact .\import.sqlite --csv .\import.csv --xlsx .\import.xlsx
+& $DV --vault .\vault organize --output .\import.sqlite
+python .\tools\verify_frappe_compat.py --upstream ..\Datavault --artifact .\import.sqlite
 ```
 
-`organize_to_import.py` writes the labels the importer maps, with Frappe's CSV
-escaping and literal-string XLSX cells; `verify_frappe_compat.py` runs the app's
-own analyzer over every row and cell and reports the rows MariaDB will refuse as
-duplicates. [docs/FRAPPE_COMPATIBILITY.md](docs/FRAPPE_COMPATIBILITY.md) is the
-full audit: the field mapping, the 56 combination types, the value rules as
-pinned by a fixture generated from the app's source, and the two documented
-cases where the database itself refuses a row.
+```bash
+# on the site; copy the artifact to the server first
+bench --site <site> execute datavault.db_import.import_database \
+  --kwargs "{'source_path': '/srv/datavault/import.sqlite', 'import_type': 'insert', 'batch_size': 5000, 'background': True}"
+```
+
+Reading the artifact is not what limits an import: 200,074 rows scan at ~466,000
+rows/s (2.1 µs per row), so a million rows cost about two seconds of reading
+against hours of provider work. `batch_size` (500 → 5000), `background`, and
+`start_after` for resuming are the knobs that matter.
+[docs/FRAPPE_COMPATIBILITY.md](docs/FRAPPE_COMPATIBILITY.md) is the audit:
+the field mapping, the 56 combination types, the value rules pinned by a fixture
+generated from the app's source, the import-speed measurements, and the two
+documented cases where the database itself refuses a row.
+
+**Provenance.** `source_path` is whatever the scan stored, and a scan stores
+`hmac:<hex>` keyed identifiers by default — so an artifact carries no plaintext
+paths unless that vault was scanned with `--keep-source-paths`. Keyed identifiers
+still let a failed-row report point at the same record across runs, without
+putting a directory tree on the server. `source_record_id` and `source_line` come
+from the vault unchanged.
+
+Sites older than 2.1.0 have no `db_import`; for those the artifact projects to a
+spreadsheet with `python .\tools\organize_to_import.py --artifact .\import.sqlite
+--csv .\import.csv --xlsx .\import.xlsx` and is loaded through Data Import.
 
 Multi-value fields explode into one row per value — two emails produce two
 rows, never a joined cell — and `--max-expansions` caps that per record with
@@ -292,37 +313,6 @@ levels, CRLF/BOM/non-UTF-8/overlong input, schema conformance, determinism and a
 streaming run at scale) and prints a single pass/fail report. It runs each test
 target separately and names every failing test with its panic line, so one red
 target cannot hide the others.
-
-### Cross-implementation audit (browser engine as oracle)
-
-The same contract is implemented twice: by this engine, and by a self-contained
-browser engine vendored at `vendor/oracle/CredExtract_Pro_Advanced.html`
-(`window.CredEngine`, offline, no network, no storage). A second implementation
-is only worth having if it is measured, so `tools/audit_js_engine.mjs` runs the
-browser engine headless over `tests/fixtures/js_engine_cases.json` — 33 cases
-written from the contract, not from either implementation — and reports every
-field where it diverges:
-
-```powershell
-node tools\audit_js_engine.mjs            # exit code 1 while a divergence remains
-node tools\audit_js_engine.mjs --verbose  # every case, with observed values
-```
-
-It needs Node 18+ and nothing else. `docs/JS_ENGINE_AUDIT.md` records the
-findings: nine defects, several of them corruption rather than omission — two
-identifiers collapsed into a password and reported `VALID`, an IPv4 prefix
-stripped as noise that fabricated a `USERNAME_PASSWORD` record, and the
-space-separated `URL EMAIL PASS` form (three of the six primary structures)
-skipped entirely.
-
-Those defects are fixed in `web/CredExtract_Pro_2.1.0.html`, which
-`tools/patch_oracle.py` derives from the untouched baseline and which audits at
-**33/33 cases, 0 invariant violations**; the baseline stays at 14/33 on purpose,
-so the improvement is measured on every run instead of remembered. The parts
-that already agreed are the parts worth borrowing: the browser engine's
-registrable-domain logic, its `domain_unresolved=<reason>` notes and its
-domain/audit panes are the review workflow this engine's output deserves.
-
 
 Real dumps are noisy, so the engine harmonises each line before judging it: row
 numbers (`42. `, `[7] `, `Row 12: `, `123|`), timestamps, log levels, bullets,
