@@ -156,7 +156,7 @@ complete flag list and defaults for each):
 | `control` | Pause, resume, or cancel a running job (`--job ID`) |
 | `search` | Metadata search, or ripgrep-style original-content search (`--pattern`) |
 | `export` | On-demand CSV/XLSX export (filters, `--columns`, `--redact`, `--prune`) |
-| `organize` | Prepare recognized records as a Frappe "Datavault" import SQLite file (`--output`, `--type`, `--max-expansions`, `--extra-as-unknown`, `--dry-run`) |
+| `organize` | Prepare recognized records as a Frappe "Datavault" import database (`--output`, `--type`, `--max-expansions`, `--extra-as-unknown`, `--dry-run`) |
 | `extract` | Classify raw text files into structured JSON Lines (`--output`, `--valid-only`, `--rejects-output`, `--keep-unclassified`, `--record-limit`, `--max-line-bytes`) |
 | `verify` | Verify database, archive blocks, and source references (`--integrity`) |
 | `stats` | Measured storage accounting (`--storage-breakdown`, `--json`, `--persist`) |
@@ -218,16 +218,35 @@ password_hash, password, metadata, unknown
 
 Only categories present in the result are included. Every category gets exactly one uniquely-named column: when a record contains several values of the same category (two URLs, three emails, ...), they are joined into that category's single cell with ` | ` (exact duplicates collapse to one) instead of spilling into `url_2`-style overflow columns. Sensitive values are exported exactly as stored unless `--redact` is given. Use `--columns` to select a subset; legacy overflow names such as `url_2` are folded back to their category, and `--columns fields` explicitly requests the combined field list.
 
+`export` is a reporting view of the vault, not an import file for the Frappe "Datavault" app: its cells join multi-value fields with ` | ` and it carries engine columns the app has no field for (an unmapped column is an import error there). Use `organize` plus `tools/organize_to_import.py` for that ([docs/FRAPPE_COMPATIBILITY.md](docs/FRAPPE_COMPATIBILITY.md)).
+
 ## Frappe "Datavault" import
 
 `datavault organize --output <FILE>` turns indexed records into a new SQLite
-file the Frappe `Datavault` app imports directly; the vault itself is never
-modified. The file holds `frappe_import` (one row per credential, columns
-`row_id, source_record_id, source_path, source_line, entry_id, naming_series,
-type, url_name, domain_name, email_address, username, phone, password,
-ipv4_or_ipv6, unknown` and index `idx_frappe_import_source`),
+file; the vault itself is never modified. The file holds `frappe_import` (one
+row per credential, columns `row_id, source_record_id, source_path, source_line,
+entry_id, naming_series, type, url_name, domain_name, email_address, username,
+phone, password, ipv4_or_ipv6, unknown` and index `idx_frappe_import_source`),
 `import_skipped` (records that could not become a row, with a reason), and
 `organize_summary` (counts for auditing).
+
+That file is **staging**: the Frappe `Datavault` app runs on MariaDB or
+PostgreSQL, refuses SQLite at installation, and its only bulk-entry path is Data
+Import (CSV/XLS/XLSX). The last mile is a projection, and it is verified against
+the app's own code:
+
+```powershell
+python .\tools\organize_to_import.py --artifact .\import.sqlite --csv .\import.csv --xlsx .\import.xlsx
+python .\tools\verify_frappe_compat.py --upstream ..\Datavault --artifact .\import.sqlite --csv .\import.csv --xlsx .\import.xlsx
+```
+
+`organize_to_import.py` writes the labels the importer maps, with Frappe's CSV
+escaping and literal-string XLSX cells; `verify_frappe_compat.py` runs the app's
+own analyzer over every row and cell and reports the rows MariaDB will refuse as
+duplicates. [docs/FRAPPE_COMPATIBILITY.md](docs/FRAPPE_COMPATIBILITY.md) is the
+full audit: the field mapping, the 56 combination types, the value rules as
+pinned by a fixture generated from the app's source, and the two documented
+cases where the database itself refuses a row.
 
 Multi-value fields explode into one row per value — two emails produce two
 rows, never a joined cell — and `--max-expansions` caps that per record with

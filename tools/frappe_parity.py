@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""Generate the Frappe value-parity fixture from the upstream app's rules.
+"""Generate the Frappe parity fixtures from the upstream app's own rules.
 
 `datavault organize` must normalise, deduplicate and type values exactly as the
 Frappe "Datavault" app does, because the artifact is imported by that app.  The
-app's own `datavault_config.py` is the source of truth, so this script *executes*
-that module and records what its functions answer for a matrix of edge cases.
-The result is a dependency-free TSV fixture that a Rust unit test replays
-(`frappe_value_rules_match_the_upstream_app` in `src/organize.rs`).
+app's own source is the source of truth, so this script *executes* it and records
+what it answers.  Two fixtures come out:
+
+* `tests/fixtures/frappe_parity.tsv` -- value rules and the 56 combination
+  types, replayed by a Rust unit test (`frappe_value_rules_match_the_upstream_app`
+  in `src/organize.rs`).
+* `tests/fixtures/frappe_import_contract.json` -- the *import surface*: the eight
+  value fields and their doctypes, the labels and header spellings the importer
+  accepts, the CSV formula conventions, the stored-value limits, and the pinned
+  upstream commit.  `tools/verify_frappe_compat.py` and the battery check our
+  artifacts against it without needing a checkout.
 
 Usage:
 
     git clone --depth 1 https://github.com/josuecano22222-rgb/Datavault /tmp/frappe_dv
     python3 tools/frappe_parity.py --upstream /tmp/frappe_dv/datavault/datavault_config.py \
-        --out tests/fixtures/frappe_parity.tsv
+        --out tests/fixtures/frappe_parity.tsv \
+        --contract-out tests/fixtures/frappe_import_contract.json
 
-The fixture is plain text on purpose: hex-encoded values keep the file stable
+The fixtures are plain text on purpose: hex-encoded values keep them stable
 across platforms and make invisible whitespace differences reviewable.
 """
 
@@ -22,6 +30,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
+import re
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -179,10 +190,253 @@ def hexed(text: str) -> str:
     return text.encode("utf-8", "surrogatepass").hex()
 
 
+# --------------------------------------------------------------- contract
+
+# Samples that pin the CSV conventions.  Every one of them is a value that a
+# password cell can legitimately hold, and each exercises a different rule:
+# a leading formula trigger, an apostrophe the reader would mistake for its own
+# escape marker, embedded newlines and carriage returns, quotes, and padding.
+CSV_SAMPLES = [
+    "plain",
+    "",
+    "=1+1",
+    "+1+1",
+    "-1+1",
+    "@SUM(A1)",
+    "\t=1+1",
+    "\r=1+1",
+    "'=1+1",
+    "''=1+1",
+    "'plain",
+    "a,b",
+    'say "hi"',
+    "line\nbreak",
+    "carriage\rreturn",
+    "crlf\r\nbreak",
+    "  padded  ",
+    "trailing\t",
+    "ünïcode",
+    "😀",
+    "a" * 140,
+]
+
+
+def _import_edge(path: Path, package: str):
+    """Import a Frappe-independent module from the checkout."""
+
+    return importlib.import_module(f"datavault.{path.stem}")
+
+
+def _literal_assignments(path: Path) -> dict[str, object]:
+    """Read module-level literal constants without executing the module.
+
+    `import_provider.py` imports Frappe, so its label and alias tables cannot be
+    imported here; they are plain literals, and parsing them is exact.
+    """
+
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: dict[str, object] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        try:
+            found[target.id] = ast.literal_eval(node.value)
+        except (ValueError, SyntaxError):
+            continue
+    return found
+
+
+def _repo_metadata(repo: Path | None) -> dict[str, object]:
+    meta: dict[str, object] = {}
+    if repo is None:
+        return meta
+    changelog = repo / "CHANGELOG.md"
+    if changelog.exists():
+        match = re.search(r"^##\s+(\S+)", changelog.read_text(encoding="utf-8"), re.MULTILINE)
+        if match:
+            meta["version"] = match.group(1)
+    try:
+        meta["commit"] = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        meta["commit_date"] = subprocess.run(
+            ["git", "-C", str(repo), "log", "-1", "--date=short", "--format=%ad"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        meta["commit_subject"] = subprocess.run(
+            ["git", "-C", str(repo), "log", "-1", "--format=%s"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return meta
+
+
+def _doctype_metadata(repo: Path | None) -> dict[str, object]:
+    """Field limits, uniqueness and naming for the doctypes the import creates."""
+
+    if repo is None:
+        return {}
+    out: dict[str, object] = {}
+    doctype_root = repo / "datavault" / "datavault" / "doctype"
+    for app_doctype in ("datavault_entry", "url_datavault", "domain_datavault",
+                        "email_datavault", "username_datavault", "phone_datavault",
+                        "password_datavault", "ip_datavault", "unknown_datavault"):
+        path = doctype_root / app_doctype / f"{app_doctype}.json"
+        if not path.exists():
+            continue
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        fields = {}
+        for field in doc.get("fields", []):
+            if field.get("fieldtype") in ("Section Break", "Column Break", "Tab Break"):
+                continue
+            fields[field["fieldname"]] = {
+                "fieldtype": field.get("fieldtype"),
+                "label": field.get("label"),
+                "reqd": bool(field.get("reqd")),
+                "unique": bool(field.get("unique")),
+                "default": field.get("default"),
+                "options": field.get("options"),
+                # Frappe stores a `Data` field in 140 characters.
+                "max_chars": 140 if field.get("fieldtype") == "Data" else None,
+            }
+        out[doc["name"]] = {
+            "autoname": doc.get("autoname"),
+            "naming_rule": doc.get("naming_rule"),
+            "fields": fields,
+        }
+    return out
+
+
+def _max_value_chars(cfg) -> int:
+    """Derive the stored-value limit from behaviour instead of a literal."""
+
+    low = 1
+    for candidate in (140, 139, 141):
+        try:
+            cfg.normalize_value("username", "a" * candidate)
+        except BaseException:  # noqa: BLE001 - the rejection message is translation-dependent
+            return candidate - 1
+    # Fall back to a bisection if the boundary ever moves.
+    high = 1000
+    while low < high:
+        middle = (low + high + 1) // 2
+        try:
+            cfg.normalize_value("username", "a" * middle)
+            low = middle
+        except BaseException:  # noqa: BLE001
+            high = middle - 1
+    return low
+
+
+def build_contract(upstream: Path, repo: Path | None) -> dict[str, object]:
+    """Assemble the import contract from the app's own code and DocType JSON."""
+
+    cfg = sys.modules["datavault.datavault_config"]
+    import_utils = _import_edge(upstream.parent / "import_utils.py", "datavault")
+    export_utils = _import_edge(upstream.parent / "export_utils.py", "datavault")
+
+    provider_literals = _literal_assignments(upstream.parent / "import_provider.py")
+    labels = provider_literals.get("_IMPORT_LABELS", {})
+    padded_aliases = provider_literals.get("_IMPORT_HEADER_ALIASES", {})
+
+    # `_IMPORT_FIELDNAMES` is `{*VALUE_FIELDS, "type", "naming_series",
+    # "entry_name", "name", *_IMPORT_HEADER_ALIASES}` in the provider; rebuild it
+    # without importing Frappe.
+    provider_fieldnames = sorted(
+        set(cfg.VALUE_FIELDS)
+        | {"type", "naming_series", "entry_name", "name"}
+        | set(padded_aliases)
+    )
+
+    csv_escape = []
+    csv_roundtrip = []
+    for sample in CSV_SAMPLES:
+        escaped = export_utils.escape_formula_injection(sample)
+        escaped = "" if escaped is None else escaped
+        csv_escape.append([sample, escaped])
+        # Write one cell through the app's own writer and read it back with the
+        # app's own reader: the pair is what "compatible" means for a CSV cell.
+        content = export_utils.csv_content([{"v": sample}], ["v"], {"v": "v"})
+        rows = import_utils.read_csv_rows(content)
+        cell = rows[1][0] if len(rows) > 1 and rows[1] else None
+        csv_roundtrip.append([sample, "" if cell is None else cell])
+
+    doctypes = _doctype_metadata(repo)
+
+    return {
+        "generated_by": "tools/frappe_parity.py",
+        "note": (
+            "Derived from the named upstream checkout by executing its own "
+            "datavault_config.py, import_utils.py and export_utils.py and by "
+            "reading its DocType JSON. Do not edit by hand."
+        ),
+        "upstream": {**_repo_metadata(repo), "config": str(upstream), "app": "datavault"},
+        "primary_doctype": cfg.PRIMARY_DOCTYPE,
+        "password_doctype": cfg.PASSWORD_DOCTYPE,
+        "value_fields": {
+            field: {
+                "doctype": spec[0],
+                "value_field": spec[1],
+                "alias": spec[2],
+                "label": spec[3],
+            }
+            for field, spec in cfg.VALUE_FIELDS.items()
+        },
+        "optional_fields": sorted(cfg.OPTIONAL_FIELDS),
+        "case_insensitive_fields": sorted(cfg.CASE_INSENSITIVE_VALUES),
+        "types": [{"name": name, "fields": list(fields)} for name, fields in cfg.TYPE_FIELDS.items()],
+        "type_options_in_field": [
+            option.strip()
+            for option in (
+                doctypes.get(cfg.PRIMARY_DOCTYPE, {}).get("fields", {}).get("type", {}).get("options")
+                or ""
+            ).split("\n")
+            if option.strip()
+        ],
+        "max_value_chars": _max_value_chars(cfg),
+        "import_labels": labels,
+        "import_fieldnames": provider_fieldnames,
+        "padded_header_aliases": padded_aliases,
+        "header_aliases": dict(import_utils._HEADER_ALIASES),
+        "ignored_headers": sorted(import_utils._IGNORED_HEADERS),
+        "formula_trigger_chars": list(export_utils.FORMULA_TRIGGER_CHARS),
+        "illegal_xml_characters": export_utils.ILLEGAL_CHARACTERS_RE.pattern,
+        "literal_sheet_name": export_utils.LITERAL_SHEET_NAME,
+        "csv_escape": csv_escape,
+        "csv_roundtrip": csv_roundtrip,
+        "doctypes": doctypes,
+        "databases": ["mariadb", "postgres"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, type=Path, help="path to datavault_config.py")
     parser.add_argument("--out", required=True, type=Path, help="fixture file to write")
+    parser.add_argument(
+        "--contract-out",
+        type=Path,
+        help="write the import contract JSON (the app's schema, labels and CSV rules)",
+    )
+    parser.add_argument(
+        "--upstream-repo",
+        type=Path,
+        help="checkout root, for the pinned commit, version and DocType JSON "
+        "(default: two directories above --upstream)",
+    )
     args = parser.parse_args()
 
     cfg = load_upstream(args.upstream)
@@ -261,6 +515,23 @@ def main() -> int:
         "wrote %s: %d types, %d value rows"
         % (args.out, len(cfg.TYPE_FIELDS), sum(1 for line in lines if line.startswith("value\t")))
     )
+
+    if args.contract_out:
+        repo = args.upstream_repo or args.upstream.parent.parent
+        contract = build_contract(args.upstream, repo)
+        args.contract_out.parent.mkdir(parents=True, exist_ok=True)
+        args.contract_out.write_text(
+            json.dumps(contract, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        print(
+            "wrote %s: %d headers, %d csv samples, %d doctypes"
+            % (
+                args.contract_out,
+                len(contract["header_aliases"]),
+                len(contract["csv_roundtrip"]),
+                len(contract["doctypes"]),
+            )
+        )
     return 0
 
 

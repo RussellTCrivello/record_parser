@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+### Added (verified compatibility with the consuming app)
+
+- **The last mile to the Frappe "Datavault" app now exists.** `organize` writes a
+  SQLite artifact, but that app runs on MariaDB or PostgreSQL, refuses SQLite at
+  installation, and takes bulk data only through Data Import (CSV/XLS/XLSX) — so
+  the artifact could not reach it at all. `tools/organize_to_import.py` projects
+  `frappe_import` into a Data-Import-ready CSV and/or XLSX: the nine label
+  headers the importer maps, Frappe's CSV formula conventions (including the
+  apostrophe doubling that `read_csv_rows` reverses), a UTF-8 BOM with CRLF, and
+  literal-string XLSX cells with carriage returns written as `&#13;`. It refuses
+  to write a file that would have to alter a value — including an XLSX whose cell
+  holds a control character XML cannot carry, where the app's own writer deletes
+  the character; CSV keeps every byte there — and reports the rows the target
+  database refuses as duplicates (MariaDB folds case, accents and trailing
+  spaces; PostgreSQL does not).
+- **`tools/verify_frappe_compat.py` decides compatibility with the app's own
+  code.** It executes the checkout's `datavault_config.py`, `import_utils.py` and
+  `export_utils.py` and runs `canonical_header`/`analyze_import_row`/`read_csv_rows`
+  over our artifact, CSV and XLSX; verifies the committed contract fixture
+  (labels, 21 header spellings, 56 types in `type`-Select order, the 140-character
+  limit, value DocTypes, escaping, illegal-XML-character pattern); detects drift
+  by regenerating the parity fixtures; and carries 15 negative controls so a green
+  run means something. Measured against upstream `c8a7c0c1` (app 2.0.0):
+  **355 checks, 0 failed**, including 74 sample rows covering every combination
+  type.
+- **`tests/fixtures/frappe_import_contract.json`** pins the import surface that
+  the value-rules fixture cannot express (labels, header aliases, ignored Frappe
+  internals, CSV/XLSX conventions, DocType limits, the upstream commit).
+  `tools/frappe_parity.py --contract-out` regenerates it from a checkout.
+- **Battery stage 17** runs the contract and the artifact → CSV/XLSX → read-back
+  projection offline, and the app's own analyzer when `DATAVAULT_UPSTREAM` points
+  at a checkout.
+- **`docs/FRAPPE_COMPATIBILITY.md`** is the audit: why a direct database hand-off
+  is impossible (SQLite refused, password document names are random), the field
+  mapping from our 28 engine fields, the 56 types and the multi-identifier case
+  our `NEEDS_REVIEW` rule does not break, the value rules with their evidence,
+  the two rows a database refuses, and what remains unverified here.
+
 ### Changed (CLI cost and storage growth)
 
 - **A read-only command no longer writes the vault.** `db::init_schema` ran nine
