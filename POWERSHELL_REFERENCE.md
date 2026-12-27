@@ -260,10 +260,11 @@ $chunk = 0
 while ($true) {
     $chunk++
     $out  = "C:\Users\P\Data\import-$chunk.sqlite"
-    $line = & .\datavault.exe --vault "C:\Datavault\vault" organize --output $out --after-record-id $after
-    "$line"
-    if ($line -notmatch 'the next chunk starts with --after-record-id (\d+)') { break }
-    $after = [int64]$Matches[1]
+    $text = (& .\datavault.exe --vault "C:\Datavault\vault" organize --output $out --after-record-id $after) -join "`n"
+    "$text"
+    if ($text -match 'the next chunk starts with --after-record-id (\d+)') {
+        $after = [int64]$Matches[1]
+    } else { break }   # the vault is exhausted
 }
 ```
 

@@ -201,11 +201,19 @@ organize: records_read=120000 organized=118400 skipped=1600 rows=118400 planned_
   $chunk = 0
   while ($true) {
       $chunk++
-      $out  = "C:\Users\P\Data\import-$chunk.sqlite"
-      $line = & $DV --vault $VAULT organize --output $out --after-record-id $after
-      "$line"
-      if ($line -notmatch 'the next chunk starts with --after-record-id (\d+)') { break }
-      $after = [int64]$Matches[1]
+      $out  = "C:\Users\P\Data\chunks\import-$chunk.sqlite"
+      # -join, because the summary is several lines: an array would test each
+      # line separately instead of the whole output.
+      $text = (& $DV --vault $VAULT organize --output $out --after-record-id $after) -join "`n"
+      $text
+      if ($text -match 'the next chunk starts with --after-record-id (\d+)') {
+          $after = [int64]$Matches[1]
+          Write-Host "chunk $chunk written; next chunk starts after record $after"
+      } else {
+          Write-Host "done: the vault is exhausted, the last artifact is import-$chunk.sqlite"
+          Write-Host "if that file reports rows=0 it covered nothing -- delete it"
+          break
+      }
       if ($chunk -ge 500) { Write-Error 'chunking is not converging'; break }
   }
   ```
