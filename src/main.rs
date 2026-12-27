@@ -222,6 +222,13 @@ struct OrganizeArgs {
     path: Option<String>,
     #[clap(long, alias = "status-filter", value_name = "TEXT", help = "Only records with this status (ok, error, or a tag)")]
     status: Option<String>,
+    #[clap(
+        long,
+        default_value_t = 0,
+        value_name = "ID",
+        help = "Start after this vault record id (chunk a vault larger than --record-limit; the summary prints where the next chunk starts)"
+    )]
+    after_record_id: i64,
     #[clap(long, default_value_t = 1_000_000, value_name = "N", help = "Maximum records to organize")]
     record_limit: usize,
     #[clap(long, default_value_t = organize::DEFAULT_MAX_EXPANSIONS, value_name = "N", help = "Maximum output rows per record (multi-value fields explode into one row per value)")]
@@ -563,6 +570,19 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
         return Ok(());
     }
 
+    // A limit above the ceiling is clamped, not obeyed -- and never silently: the
+    // note names the way past it (chunks) before any vault work starts, so it is
+    // printed even when the vault cannot be opened.
+    if let Command::Organize(a) = &cli.command {
+        if a.record_limit > 1_000_000 && !a.quiet {
+            eprintln!(
+                "note: --record-limit {} is clamped to 1000000 records per artifact; \
+                 continue past it with --after-record-id <ID> (the summary prints the id)",
+                a.record_limit
+            );
+        }
+    }
+
     let create = matches!(cli.command, Command::Scan(_) | Command::Import(_) | Command::Resume(_));
     // `extract` reads the given files and never touches the vault, so it runs
     // before the vault is opened.
@@ -765,6 +785,7 @@ fn run(cli: Cli) -> std::result::Result<(), i32> {
                 classification: a.classification.clone(),
                 path: a.path.clone(),
                 status: a.status.clone(),
+                after_record_id: a.after_record_id.max(0),
                 record_limit: a.record_limit.max(1).min(1_000_000),
                 max_expansions: a.max_expansions,
                 extra_as_unknown: a.extra_as_unknown,

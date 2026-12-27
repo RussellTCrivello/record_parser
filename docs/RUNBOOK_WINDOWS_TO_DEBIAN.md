@@ -180,14 +180,56 @@ organize: records_read=120000 organized=118400 skipped=1600 rows=118400 planned_
   and are **not** imported.
 * `rows` is what the server will insert: multi-value records explode into one row
   per value, so `rows` can exceed `organized`.
-* **`--record-limit` defaults to 1,000,000 records** (it is clamped to that
-  ceiling — raising the flag does not go past it). If your vault holds more, the
-  artifact is a prefix of it: the run prints `record limit reached: only the first
-  N record(s) were organized` and the summary records `record_limit_reached=1`.
-  Split such a corpus into several artifacts instead (for example one pass per
-  `--type`, imported one after another with `import_type: 'upsert'`); the preflight
-  in §7 reports the flag, so a truncated artifact cannot pass unnoticed.
+* **`--record-limit` stops a pass after 1,000,000 records — and it counts
+  *records read*, not rows.** One record can explode into several rows, so
+  `rows` is normally larger than `organized` (on the first real corpus,
+  1,000,000 records read produced 1,107,666 rows). A pass that stops at the limit
+  prints
 
+  ```
+  record limit reached: only the first 1000000 record(s) were organized; the next chunk starts with --after-record-id 1234567
+  ```
+
+  and records `record_limit_reached=1` in the summary and in the artifact.
+* **A vault larger than the limit is organized in chunks; the summary tells you
+  where the next chunk starts.** `--after-record-id <ID>` begins strictly after
+  that vault record id, so a pass continues exactly where the previous one
+  stopped — no record is read twice, none is skipped:
+
+  ```powershell
+  $after = 0
+  $chunk = 0
+  while ($true) {
+      $chunk++
+      $out  = "C:\Users\P\Data\import-$chunk.sqlite"
+      $line = & $DV --vault $VAULT organize --output $out --after-record-id $after
+      "$line"
+      if ($line -notmatch 'the next chunk starts with --after-record-id (\d+)') { break }
+      $after = [int64]$Matches[1]
+      if ($chunk -ge 500) { Write-Error 'chunking is not converging'; break }
+  }
+  ```
+
+  Every chunk is a complete, independently importable artifact covering a
+  distinct range of vault ids, and the ranges together cover the vault exactly
+  once (the regression suite asserts this over a real scan). Import them in
+  any order (§9) — they cannot overlap, because the boundary is a record id and
+  chunk *k+1* starts after the last id chunk *k* read. Chunk sizes are yours to
+  choose: `--record-limit 5000000` gives fewer, larger files and fewer imports.
+
+  **Do not try to cover a large vault with `--type` passes.** A type filter
+  *drops* every record whose type does not match, so a sequence of `--type` runs
+  does not add up to the vault — it silently loses whatever no pass selected.
+  `--after-record-id` is the only filter-free way to walk the whole vault.
+
+  What to expect: the interrupted scan session (§3) read 1,162,774 records from
+  52.7 MiB of a 4,000 MiB corpus, i.e. roughly 22,000 records per MiB. If that
+  density holds, the finished vault holds on the order of **80–90 million
+  records** — about 90 chunks at the default limit, and (at the 185 bytes/row
+  measured on the 200,074-row benchmark artifact) **15–20 GB of SQLite** to
+  transfer and import. Measure after the scan (§3 prints the record count) and
+  size your disk, transfer and import window from the real number, not from this
+  estimate.
 Useful knobs, if you need them:
 
 ```powershell
@@ -304,7 +346,7 @@ Read the answer:
 | `first_row_id` / `last_row_id` | `1` and `rows` — dense ids, so resuming never skips a row |
 | `format` | `frappe_import/1` |
 | `summary.rows_written` | the same `rows` |
-| `summary.record_limit_reached` | `0` — a `1` means the artifact is a prefix, see §4 |
+| `summary.record_limit_reached` | `0` — a `1` means the artifact is a prefix: continue it with `--after-record-id <ID>`, see §4 |
 | `skipped.total` + `skipped.reasons` | the `skipped=` count and its reasons |
 | `columns` | 15 names, `row_id` first |
 
@@ -377,6 +419,15 @@ commits is the single biggest speed change available on the server side. Reading
 the artifact costs about 2 µs per row, so the time you wait is the site's own
 per-entry work, not the file.
 
+**One job per chunk.** §4 can hand you several artifacts (`import-1.sqlite`,
+`import-2.sqlite`, …). Import them one job at a time and let each finish before
+starting the next — the queue will happily accept them all at once, and `N`
+concurrent imports of `batch_size 5000` is an easy way to overload the site's own
+database. Order does not matter: each chunk covers a distinct range of vault ids
+and none of them overlaps another, so `start_after` is not needed between chunks
+(it is only for resuming *one* artifact at a row, see §10). Delete each chunk as
+soon as its import is finished (§11).
+
 ---
 
 ## 10. Watch, steer, resume (Debian)
@@ -438,7 +489,8 @@ bench --site <site> execute frappe.db.count --args '["Email Datavault"]'
 ```
 
 The first number must equal the artifact's `rows` plus whatever the site already
-had. The value DocTypes grow with the distinct values, so they are usually
+had — with several chunks, the sum of their `rows` (`artifact_summary` reports one
+per file). The value DocTypes grow with the distinct values, so they are usually
 smaller. Then spot-check one entry in the Desk: it should show its password link
 and one login identifier, with the type label the organizer derived.
 

@@ -964,3 +964,37 @@ copies one row through ordinary read and write connections. `REVISION = 10`.
 Upstream reached `efb5258` (2.1.2) during the same day; the drift check flagged it,
 the fixture was regenerated, and the artifact contract was confirmed unchanged.
 
+## Addendum — a corpus larger than one artifact (round 3)
+
+The first run on real data was accepted as evidence for everything the previous
+round claimed — `cargo test` 126 passed, the battery 424 checks / 0 failed,
+`verify_frappe_compat.py --artifact` 333 checks / FRAPPE COMPATIBLE on the
+1,107,666-row artifact — and it also produced the one finding that mattered: the
+artifact covered **1.3 %** of the corpus. The vault held 1,162,774 records from
+52.7 MiB of a 4,000 MiB corpus, and `organize` stopped at its 1,000,000-record
+default after one thirty-third of the files.
+
+That was not a bug in any single line, but a missing capability: there was no way
+to walk past the limit. `--record-limit` was clamped to 1,000,000 and a bigger
+value was silently reduced; `--type` passes look like a workaround but are not,
+because a type filter drops every record of another type. The fix is
+`--after-record-id <ID>`, i.e. the keyset cursor the pager already used, exposed
+as a flag:
+
+* a pass starts strictly after the id it is given, so chunks are disjoint by
+  construction and the boundary is a record id — a record's rows never straddle
+  two artifacts;
+* the run that reaches the limit prints the id to continue from, so the next
+  command is copied, not derived;
+* `--record-limit` above the ceiling is still clamped (one artifact per import
+  job, and a job is 7,200 s), but the clamp is now stated on stderr instead of
+  being applied in silence;
+* the default (`0` = first record) leaves every existing invocation, and the
+  artifact it writes, unchanged.
+
+Evidence is the same shape as before — a real scan, three chunks, ids compared
+against the vault's own `record_index`, and a battery stage that runs the shipped
+binary rather than reading the source. The numbers that set the size of the job
+are in `docs/RUNBOOK_WINDOWS_TO_DEBIAN.md` §4, with the estimate labelled as an
+estimate: ~22,000 records per MiB measured, so ~80–90 M records and 15–20 GB of
+artifacts if that density holds over all 33 files.

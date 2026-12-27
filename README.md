@@ -160,7 +160,7 @@ complete flag list and defaults for each):
 | `control` | Pause, resume, or cancel a running job (`--job ID`) |
 | `search` | Metadata search, or ripgrep-style original-content search (`--pattern`) |
 | `export` | On-demand CSV/XLSX export (filters, `--columns`, `--redact`, `--prune`) |
-| `organize` | Prepare recognized records as a Frappe "Datavault" import database (`--output`, `--type`, `--max-expansions`, `--extra-as-unknown`, `--dry-run`) |
+| `organize` | Prepare recognized records as a Frappe "Datavault" import database (`--output`, `--type`, `--max-expansions`, `--extra-as-unknown`, `--record-limit`, `--after-record-id`, `--dry-run`) |
 | `extract` | Classify raw text files into structured JSON Lines (`--output`, `--valid-only`, `--rejects-output`, `--keep-unclassified`, `--record-limit`, `--max-line-bytes`) |
 | `verify` | Verify database, archive blocks, and source references (`--integrity`) |
 | `stats` | Measured storage accounting (`--storage-breakdown`, `--json`, `--persist`) |

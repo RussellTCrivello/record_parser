@@ -2,6 +2,41 @@
 
 ## [Unreleased]
 
+### Added (a corpus larger than one artifact — found on the first 4 GB corpus)
+
+- **`organize --after-record-id <ID>`** starts a pass strictly after that vault
+  record id, so a vault bigger than `--record-limit` is organized as several
+  artifacts that together cover it exactly once: no record is read twice, none is
+  missed, and the chunk boundary is a record id, so a record's rows can never be
+  split across two files. The default (`0`) is the old behaviour, and an artifact
+  built by a default run is identical to one built by 2.1.x from the same vault.
+- **The run that hits the limit now prints where the next one starts**:
+  `record limit reached: only the first 1000000 record(s) were organized; the
+  next chunk starts with --after-record-id 1234567`. Before, the message named the
+  limit and stopped there, which left the operator to find the boundary in SQL.
+- **A `--record-limit` above the ceiling is disclosed, not dropped.** The value is
+  still clamped to 1,000,000 records per artifact (a 4,000 MiB corpus is plausibly
+  tens of millions of records, and the app's import job is a 7,200-second job —
+  one artifact per job keeps every import retryable), but the clamp now prints
+  `note: --record-limit N is clamped to 1000000 records per artifact; continue
+  past it with --after-record-id <ID>` before any vault work.
+- Why it was needed, from the first real run: the corpus is 33 files / 4,000 MiB:
+  the interrupted scan had already produced 1,162,774 records from 52.7 MiB
+  (about 22,000 records per MiB), and `organize` therefore stopped after
+  1,000,000 records — `organized=737108 skipped=262892 rows=1107666` — i.e. the
+  artifact was a 1.3 %-of-the-corpus prefix. A `--type` pass cannot cover the
+  rest: a type filter *drops* every record of another type.
+- Docs: runbook §4 now carries the PowerShell chunk loop, states that the limit
+  counts records read (not rows), and sizes the job from the measured density
+  (~80–90 M records and 15–20 GB of artifacts if that density holds over the full
+  corpus); `COMMAND_REFERENCE.md`, `POWERSHELL_REFERENCE.md` and `README.md`
+  document both flags.
+- Tests: `organize_chunks_a_vault_by_record_id` (end to end: a real scan, three
+  chunks at `--record-limit 2`, ids disjoint and covering the vault, the hint
+  printed) and `a_chunk_starts_after_the_record_it_is_given` (unit). The battery
+  gained **stage 18** (the shipped binary exposes both flags, the ceiling is
+  disclosed, an unopenable vault writes nothing) — `REVISION = 11`.
+
 ### Added (the operator's path, and upstream 2.1.1)
 
 - **`docs/RUNBOOK_WINDOWS_TO_DEBIAN.md`** — the whole job as one sequence:

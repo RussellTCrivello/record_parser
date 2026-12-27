@@ -1101,6 +1101,98 @@ const ORG_OTHER_DOMAIN: &str = "shop.example";
 const ORG_USERNAME: &str = "erin";
 const ORG_PHONE: &str = "5550100";
 
+/// A vault larger than `--record-limit` is organized as several artifacts: each
+/// run stops at the limit and prints the id the next chunk starts after, and the
+/// chunks together cover the vault exactly once.
+#[test]
+fn organize_chunks_a_vault_by_record_id() {
+    let tmp = TempDir::new("organizechunk");
+    let corpus = tmp.sub("corpus");
+    // Six records, one row each, so a limit of two needs exactly three chunks.
+    let mut lines = String::new();
+    for index in 1..=6 {
+        lines.push_str(&format!("email=chunk{index}@login.example,password={ORG_PASSWORD}\n"));
+    }
+    fs::write(corpus.join("a.log"), lines).unwrap();
+
+    let vault = tmp.path().join("vault");
+    let logs = tmp.sub("logs");
+    let mut h = spawn_scan(&vault, &corpus, &logs, &["-j", "1"]);
+    let status = wait_exit(&mut h.child, Duration::from_secs(120), "chunk scan");
+    assert!(status.success(), "scan exited with {status}");
+
+    let conn = db(&vault);
+    let total = scalar(&conn, "SELECT COUNT(*) FROM record_index", &[]);
+    let highest = scalar(&conn, "SELECT MAX(id) FROM record_index", &[]);
+    assert_eq!(total, 6, "the corpus must index six records");
+
+    let mut seen: Vec<i64> = Vec::new();
+    let mut after = 0i64;
+    let mut chunks = 0;
+    while after < highest {
+        chunks += 1;
+        assert!(chunks <= 6, "chunking must terminate");
+        let out_db = tmp.path().join(format!("chunk{chunks}.sqlite"));
+        let after_arg = after.to_string();
+        let (ok, stdout, stderr) = run_dv(
+            &vault,
+            &[
+                "organize",
+                "--output",
+                out_db.to_str().unwrap(),
+                "--record-limit",
+                "2",
+                "--after-record-id",
+                after_arg.as_str(),
+            ],
+        );
+        assert!(ok, "chunk {chunks} failed: {stdout}{stderr}");
+
+        let art = Connection::open(&out_db).unwrap();
+        let mut stmt = art
+            .prepare("SELECT source_record_id FROM frappe_import ORDER BY source_record_id")
+            .unwrap();
+        let ids: Vec<i64> = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        if ids.is_empty() {
+            break;
+        }
+        assert!(
+            ids[0] > after,
+            "a chunk must start after the id it was given ({after}): {ids:?}"
+        );
+        seen.extend(ids.iter().copied());
+        after = *ids.last().unwrap();
+        // The hint the operator copies for the next chunk.
+        if after < highest {
+            assert!(
+                stdout.contains(&format!("--after-record-id {after}")),
+                "the run must name the next chunk's start ({after}): {stdout}"
+            );
+        }
+    }
+
+    assert_eq!(chunks, 3, "six records at two per chunk need three chunks");
+    seen.sort_unstable();
+    seen.dedup();
+    let expected: Vec<i64> = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM record_index ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        seen, expected,
+        "the chunks must cover every record exactly once, with no repeats"
+    );
+}
+
 fn org_corpus_sensitive() -> Vec<&'static str> {
     vec![
         ORG_EMAIL_A,
