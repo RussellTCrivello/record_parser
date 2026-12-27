@@ -720,6 +720,9 @@ USAGE:
     datavault organize [OPTIONS] --output <PATH>
 
 OPTIONS:
+        --after-record-id <ID>     Start after this vault record id (chunk a vault larger than
+                                   --record-limit; the summary prints where the next chunk starts)
+                                   [default: 0]
         --classification <TEXT>    Only records whose classification contains TEXT
         --dry-run                  Report counts without creating the output file
         --extra-as-unknown         Also write non-credential categories (tokens, ports, timestamps,
@@ -747,7 +750,8 @@ OPTIONS:
 | `--status <STATUS>` (alias `--status-filter`) | *(all)* | Status filter, identical to `search --status`. |
 | `--classification <SUBSTRING>` | *(all)* | Classification substring filter (upper-cased), identical to `search --classification`. |
 | `--path <SUBSTRING>` | *(all)* | Stored-path substring filter, identical to `search --path`. |
-| `--record-limit <N>` | `1000000` | Maximum records read from the vault (clamped to `[1, 1_000_000]` by the query layer). When the limit is reached, the summary says so. |
+| `--record-limit <N>` | `1000000` | Maximum records read from the vault (clamped to `[1, 1_000_000]` by the query layer). It counts **records read**, skipped ones included, so `rows` is normally larger. When the limit is reached the summary says so and prints the `--after-record-id` the next chunk starts with. |
+| `--after-record-id <ID>` | `0` | Start strictly after this vault record id. This is how a vault larger than `--record-limit` is organized in several artifacts: run again with the id the previous run printed. Ids are the vault's own, so chunks cannot overlap or skip; `0` starts at the first record and is what every pre-2.2 run did. |
 | `--max-expansions <N>` | `32` | Maximum `frappe_import` rows a single record may produce. Rows beyond the cap are dropped and reported as `capped_rows` / `capped_records`. `0` exits 2. |
 | `--extra-as-unknown` | off | Also place non-credential categories (`port`, `numerical_id`, `account_id`, `timestamp`, `token`, `api_key`, `access_token`, `password_hash`, `metadata`) into the `unknown` column. Without it those categories are dropped. Password *hashes* are never treated as passwords. |
 | `--dry-run` | off | Plan and report counts without creating the output file. Nothing is written anywhere, and no directory content is created. |

@@ -1004,6 +1004,12 @@ const READ_PAGE: usize = 4_096;
 /// overlap the inserts instead of alternating with them.
 const READ_AHEAD: usize = 2;
 
+/// The keyset cursor a run starts from: `--after-record-id` when given, so a
+/// vault larger than `--record-limit` is organized as several artifacts.
+fn starting_cursor(options: &OrganizeOptions) -> Option<i64> {
+    (options.after_record_id > 0).then_some(options.after_record_id)
+}
+
 /// The same filter set for every page; only the keyset cursor changes.
 fn page_filters(options: &OrganizeOptions, after_id: Option<i64>, limit: usize) -> Filters {
     Filters {
@@ -1036,7 +1042,7 @@ where
     F: FnMut(Vec<RecordRow>) -> bool,
 {
     let limit = options.record_limit.max(1);
-    let mut cursor: Option<i64> = None;
+    let mut cursor: Option<i64> = starting_cursor(options);
     let mut read = 0usize;
     while read < limit {
         let want = READ_PAGE.min(limit - read);
@@ -1147,7 +1153,7 @@ fn spawn_reader(
     Some((receiver, worker))
 }
 
-/// Options for [`run_organize`]; mirrors the `datavault organize` flags./// Options for [`run_organize`]; mirrors the `datavault organize` flags.
+/// Options for [`run_organize`]; mirrors the `datavault organize` flags.
 #[derive(Clone, Debug)]
 pub struct OrganizeOptions {
     pub output: PathBuf,
@@ -1155,6 +1161,11 @@ pub struct OrganizeOptions {
     pub classification: Option<String>,
     pub path: Option<String>,
     pub status: Option<String>,
+    /// Skip every record at or below this vault id, so a vault larger than
+    /// `record_limit` can be organized as several artifacts: the first run stops
+    /// at the limit, and the next one starts where it stopped.  0 (the default)
+    /// starts at the first record, which is the only behaviour before this option.
+    pub after_record_id: i64,
     pub record_limit: usize,
     pub max_expansions: usize,
     pub extra_as_unknown: bool,
@@ -1169,6 +1180,7 @@ impl Default for OrganizeOptions {
             classification: None,
             path: None,
             status: None,
+            after_record_id: 0,
             record_limit: 1_000_000,
             max_expansions: DEFAULT_MAX_EXPANSIONS,
             extra_as_unknown: false,
@@ -1189,6 +1201,9 @@ pub struct Outcome {
     pub records_capped: usize,
     pub pruned_values: usize,
     pub record_limit_reached: bool,
+    /// The vault id of the last record this run looked at, whether it became a
+    /// row, was skipped, or was capped.  The resume point for the next chunk.
+    pub last_record_id: i64,
     pub rejects: BTreeMap<&'static str, usize>,
     pub skip_reasons: BTreeMap<&'static str, usize>,
     pub dry_run: bool,
@@ -1261,6 +1276,7 @@ pub fn run_organize(vault: &Vault, options: &OrganizeOptions) -> Result<Outcome>
         let outcome = &mut outcome;
         let writer = &mut writer;
         stream_records(vault, options, |record| {
+            outcome.last_record_id = record.id;
             let plan = plan_record(&record.fields, &plan_options);
             outcome.pruned_values += plan.pruned_values;
             for (reason, count) in &plan.rejects {
@@ -1331,7 +1347,10 @@ pub fn print_summary(outcome: &Outcome) {
         if outcome.dry_run { " (dry run: nothing written)" } else { "" }
     );
     if outcome.record_limit_reached {
-        println!("record limit reached: only the first {} record(s) were organized", outcome.records_read);
+        println!(
+            "record limit reached: only the first {} record(s) were organized; the next chunk starts with --after-record-id {}",
+            outcome.records_read, outcome.last_record_id
+        );
     }
     if !outcome.skip_reasons.is_empty() {
         println!("skip reasons: {}", format_counts(&outcome.skip_reasons));
@@ -2038,6 +2057,24 @@ mod tests {
             .unwrap();
         assert_eq!(replacement_indexes, 0, "a replacement must not create an index");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chunk_starts_after_the_record_it_is_given() {
+        let mut options = OrganizeOptions::default();
+        assert_eq!(
+            starting_cursor(&options),
+            None,
+            "a default run starts at the first record"
+        );
+        options.after_record_id = 42;
+        assert_eq!(
+            starting_cursor(&options),
+            Some(42),
+            "a chunk resumes strictly after the id it was given"
+        );
+        options.after_record_id = -1;
+        assert_eq!(starting_cursor(&options), None, "a negative id is not a cursor");
     }
 
     fn summary_value(path: &Path, key: &str) -> String {

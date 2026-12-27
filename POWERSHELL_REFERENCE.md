@@ -252,6 +252,25 @@ Success prints
     --quiet
 ```
 
+### Chunking a vault larger than one artifact
+
+```powershell
+$after = 0
+$chunk = 0
+while ($true) {
+    $chunk++
+    $out  = "C:\Users\P\Data\import-$chunk.sqlite"
+    $line = & .\datavault.exe --vault "C:\Datavault\vault" organize --output $out --after-record-id $after
+    "$line"
+    if ($line -notmatch 'the next chunk starts with --after-record-id (\d+)') { break }
+    $after = [int64]$Matches[1]
+}
+```
+
+Each file is a complete artifact covering a distinct range of vault ids; together
+the chunks cover the vault exactly once. A `--type` filter cannot do this — it
+drops every record of another type.
+
 ### Parameters
 
 | Parameter | Default | Description |
@@ -261,7 +280,8 @@ Success prints
 | `--status <STATUS>` (alias `--status-filter`) | *(all)* | Status filter, identical to `search --status` (`ok`, `error`, or a classification tag). |
 | `--classification <SUBSTRING>` | *(all)* | Classification substring filter (input upper-cased), identical to `search --classification`. |
 | `--path <SUBSTRING>` | *(all)* | Stored-path substring filter, identical to `search --path`. Plaintext matching needs a `--keep-source-paths` vault. |
-| `--record-limit <N>` | `1000000` | Maximum records read from the vault (clamped to `[1, 1_000_000]`). Reaching the limit is reported in the summary. |
+| `--record-limit <N>` | `1000000` | Maximum records read from the vault (clamped to `[1, 1_000_000]`). It counts records read, skipped ones included, so `rows` is normally larger. Reaching the limit is reported in the summary, together with the `--after-record-id` the next chunk starts with. |
+| `--after-record-id <ID>` | `0` | Start strictly after this vault record id — how a vault larger than `--record-limit` is organized in several artifacts. The next id is printed by the run that hits the limit. `0` starts at the first record. |
 | `--max-expansions <N>` | `32` | Maximum import rows one record may produce. Multi-value fields explode into one row per value; rows beyond the cap are dropped and reported. `0` exits 2. |
 | `--extra-as-unknown` | off | Also place non-credential categories (ports, tokens, timestamps, hashes, ...) in the `unknown` column instead of dropping them. |
 | `--dry-run` | off | Report the counts without creating the output file (nothing is written). |

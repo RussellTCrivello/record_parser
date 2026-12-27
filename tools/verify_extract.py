@@ -33,7 +33,7 @@ import time
 
 # Bumped whenever the report changes: a pasted run can then be attributed to
 # the script that produced it, which is not otherwise possible.
-REVISION = 10
+REVISION = 11
 
 CHECKS = 0
 FAILURES: list[str] = []
@@ -1124,6 +1124,36 @@ def section_stress(corpus: Corpus, lines: int) -> None:
           "the first thousand records need no review")
 
 
+def section_organize_chunking(corpus: "Corpus") -> None:
+    """Stage 18: the shipped binary can cover a vault bigger than one artifact."""
+    section("stage 18: organize -- chunking a vault larger than one artifact")
+    code, out, _ = run([corpus.binary, "organize", "--help"])
+    check_eq(code, 0, "organize --help succeeds")
+    check("--record-limit" in out, "the record limit is documented in --help")
+    check("--after-record-id" in out, "the chunking flag is exposed in --help")
+    check("[default: 0]" in out, "chunking defaults to the first record")
+
+    # A limit above the ceiling is clamped, and the clamp is disclosed together
+    # with the way past it.  The note is printed before the vault is opened, so a
+    # vault that cannot be opened still shows it -- and nothing is written.
+    out_db = corpus.path("over-limit.sqlite")
+    code, _, err = run([
+        corpus.binary, "--vault", corpus.path("no-such-vault"), "organize",
+        "--output", out_db, "--record-limit", "2000000",
+    ])
+    check(code != 0, "an unopenable vault is refused")
+    check("clamped to 1000000" in err, "a limit above the ceiling is disclosed, not applied in silence")
+    check("--after-record-id" in err, "the disclosure names the way past the ceiling")
+    check(not os.path.exists(out_db), "the refused run writes nothing")
+
+    code, _, err = run([
+        corpus.binary, "--vault", corpus.path("no-such-vault"), "organize",
+        "--output", out_db, "--record-limit", "1000000",
+    ])
+    check("clamped" not in err, "a limit at the ceiling is not reported as clamped")
+    check(not os.path.exists(out_db), "the second refused run writes nothing either")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--binary", default=DEFAULT_BINARY, help="path to the datavault binary")
@@ -1165,6 +1195,7 @@ def main() -> int:
             section_stress(corpus, args.stress)
         section_read_purity(corpus)
         section_frappe_compat(corpus)
+        section_organize_chunking(corpus)
     finally:
         if args.keep:
             print(f"\nkept: {corpus.dir}")
