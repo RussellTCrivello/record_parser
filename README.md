@@ -270,6 +270,12 @@ the field mapping, the 56 combination types, the value rules pinned by a fixture
 generated from the app's source, the import-speed measurements, and the two
 documented cases where the database itself refuses a row.
 
+[docs/CAPACITY_AND_LIMITS.md](docs/CAPACITY_AND_LIMITS.md) answers "how much can
+it hold?" with numbers: what each store contains and how big it grows, every
+per-item cap in the engine and in the app, SQLite's own page-space ceiling for
+both files, and the arithmetic that turns a corpus size into artifacts, gigabytes
+and import hours.
+
 **Provenance.** `source_path` is whatever the scan stored, and a scan stores
 `hmac:<hex>` keyed identifiers by default — so an artifact carries no plaintext
 paths unless that vault was scanned with `--keep-source-paths`. Keyed identifiers
